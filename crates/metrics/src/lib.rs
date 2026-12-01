@@ -27,6 +27,7 @@ pub use config::{GraphActivity, GraphPolicy, MetricsOptions, RequestMetadata};
 mod trace;
 
 use memory::VramMetrics;
+pub use memory::{ProcessVramObserver, ProcessVramSample};
 use serving::ServingMetrics;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -45,6 +46,14 @@ pub struct InferenceMetrics {
 }
 
 impl InferenceMetrics {
+    /// Requests capture/replay observations only for detailed tracing. Generation
+    /// checks this before traversing model/layer counters; metrics-only serving
+    /// skips the traversal. Keep this separate from full-logit collection so
+    /// future tracing levels can select graph diagnostics independently.
+    pub fn records_graph_activity(&self) -> bool {
+        self.active.is_some()
+    }
+
     /// Numerical tracing consumes the full vocabulary for fingerprints and top-k
     /// diagnostics. Serving counters and VRAM collection do not need logits.
     pub fn needs_logits(&self) -> bool {
@@ -75,28 +84,32 @@ impl InferenceMetrics {
         request: RequestMetadata<'_>,
         options: MetricsOptions,
         device: &candle::Device,
-    ) -> Self {
+    ) -> Result<Self, String> {
         let model = request.model;
         // Keep constructors lazy: disabled instrumentation reads no clocks,
         // allocates no collector state and does not advance the request sequence.
         let request_id =
             (options.tracing() || options.metrics() || options.vram_metrics())
                 .then(|| REQUEST_SEQUENCE.fetch_add(1, Ordering::Relaxed));
-        Self {
+        let memory = options
+            .vram_metrics()
+            .then(|| {
+                VramMetrics::start(
+                    model,
+                    request_id.expect("VRAM metrics enabled"),
+                    device,
+                )
+            })
+            .transpose()?;
+        Ok(Self {
             serving: options.metrics().then(|| {
                 ServingMetrics::new(model, request_id.expect("metrics enabled"))
             }),
             active: options.tracing().then(|| {
                 ActiveTrace::new(request_id.expect("tracing enabled"), &request, device)
             }),
-            memory: options.vram_metrics().then(|| {
-                VramMetrics::start(
-                    model,
-                    request_id.expect("VRAM metrics enabled"),
-                    device,
-                )
-            }),
-        }
+            memory,
+        })
     }
 
     /// Preserve the requested limit while explaining an earlier capacity-based stop.
@@ -219,21 +232,25 @@ impl InferenceMetrics {
     }
 
     /// Finalizes each enabled collection mode after successful generation.
-    pub fn log_success(&mut self) {
-        self.log_finished(None);
+    pub fn log_success(&mut self) -> Result<(), String> {
+        self.log_finished(None)
     }
 
     /// Labels partial metrics/traces as failures so they cannot pass a baseline.
     pub fn log_failure(&mut self, reason: &str) {
-        self.log_finished(Some(reason));
+        let _ = self.log_finished(Some(reason));
     }
 
-    fn log_finished(&mut self, error: Option<&str>) {
+    fn log_finished(&mut self, error: Option<&str>) -> Result<(), String> {
         // Finish trace timing before either output is serialized or written;
         // consume collectors, then emit serving stderr before trace stdout.
+        let snapshot = self.memory.take().map(|memory| memory.finish(error));
+        let memory_error = snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.vram_error.clone());
+        let error = error.or(memory_error.as_deref());
         let mut trace = self.finish(error);
-        if let Some(memory) = self.memory.take() {
-            let snapshot = memory.finish(error);
+        if let Some(snapshot) = snapshot {
             if let Some(serving) = &mut self.serving {
                 serving.record_vram(snapshot.clone());
             }
@@ -247,6 +264,7 @@ impl InferenceMetrics {
         if let Some(record) = trace {
             record.log();
         }
+        memory_error.map_or(Ok(()), Err)
     }
 }
 

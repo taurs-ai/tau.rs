@@ -75,6 +75,10 @@ pub struct GraphActivity {
     pub forward_graph_replays: usize,
     pub gdn_layer_graph_captures: usize,
     pub gdn_layer_graph_replays: usize,
+    /// Complete attention decoder layers, including their feed-forward block.
+    /// Kept separate from legacy attention graphs that capture only an MLP.
+    pub attention_layer_graph_captures: usize,
+    pub attention_layer_graph_replays: usize,
     pub mlp_graph_captures: usize,
     pub mlp_graph_replays: usize,
 }
@@ -91,6 +95,10 @@ impl GraphActivity {
                 + other.gdn_layer_graph_captures,
             gdn_layer_graph_replays: self.gdn_layer_graph_replays
                 + other.gdn_layer_graph_replays,
+            attention_layer_graph_captures: self.attention_layer_graph_captures
+                + other.attention_layer_graph_captures,
+            attention_layer_graph_replays: self.attention_layer_graph_replays
+                + other.attention_layer_graph_replays,
             mlp_graph_captures: self.mlp_graph_captures + other.mlp_graph_captures,
             mlp_graph_replays: self.mlp_graph_replays + other.mlp_graph_replays,
         }
@@ -107,7 +115,9 @@ impl GraphActivity {
     pub fn scope(self) -> &'static str {
         match (
             self.forward_graph_replays > 0,
-            self.gdn_layer_graph_replays > 0 || self.mlp_graph_replays > 0,
+            self.gdn_layer_graph_replays > 0
+                || self.mlp_graph_replays > 0
+                || self.attention_layer_graph_replays > 0,
         ) {
             (false, false) => "none",
             (false, true) => "layer",

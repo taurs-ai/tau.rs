@@ -70,6 +70,37 @@ fn executes_jinja_and_reuses_compilation_with_fresh_context() {
     );
 }
 
+#[test]
+fn renders_generation_blocks_and_preserves_literal_tags() {
+    let assets = Assets::new();
+    assets.write(
+        "chat_template.jinja",
+        concat!(
+            "{% set role = 'outside' %} before\n ",
+            "{%- generation -%}{% set role = 'inside' %}",
+            "{{ role }} {{ messages[0].content }}{%- endgeneration -%}\n",
+            ":{{ role }}:{% raw %}{% generation %}{% endraw %}",
+            "{# {% endgeneration %} #}{{ '{% endgeneration %}' }}",
+        ),
+    );
+    let template = load_file(&assets.0, None).unwrap();
+    assert_eq!(
+        template
+            .render_default(&[ChatMessage::new("user", "hello")])
+            .unwrap(),
+        " beforeinside hello:outside:{% generation %}{% endgeneration %}"
+    );
+
+    for source in [
+        "{% generation %}",
+        "{% endgeneration %}",
+        "{% generation true %}{% endgeneration %}",
+    ] {
+        assets.write("chat_template.jinja", source);
+        assert!(load_file(&assets.0, None).is_err(), "{source}");
+    }
+}
+
 /// Automatic loading preserves checkpoint bytes; explicit files normalize newlines
 /// and take priority over standalone/embedded source.
 #[test]
@@ -226,15 +257,10 @@ fn selects_named_entries_without_compiling_unused_sources() {
     assert!(render(ChatTemplateSelection::new().with_name("broken")).is_err());
     assert!(render(ChatTemplateSelection::new().with_name("missing")).is_err());
     assets.write("override.jinja", "FILE");
-    assert_eq!(
-        render(
-            ChatTemplateSelection::new()
-                .with_name("missing")
-                .with_file(assets.0.join("override.jinja"))
-        )
-        .unwrap(),
-        "FILE"
-    );
+    let selected_file =
+        ChatTemplateSelection::new().with_file(assets.0.join("override.jinja"));
+    assert!(render(selected_file.clone().with_name("missing")).is_err());
+    assert_eq!(render(selected_file.with_name("default")).unwrap(), "FILE");
 }
 
 /// File catalogs replace embedded entries wholesale. A second default source

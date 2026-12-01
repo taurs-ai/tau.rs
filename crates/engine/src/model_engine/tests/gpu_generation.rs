@@ -135,12 +135,14 @@ fn real_model_gpu_generation_matches_traced_cpu_reference_and_resets() {
                 options,
                 &device,
                 &generation_config.eos_token_ids,
-            );
+            )
+            .unwrap();
             let settings = || token_generation::GenerationSettings {
                 device: &device,
                 config: &generation_config,
                 prefill_chunk_size: 256,
                 cuda_graph: mode,
+                cache_token_limit: None,
             };
             let expected = token_generation::generate(
                 &mut model,
@@ -216,8 +218,9 @@ fn gpu_generation_preserves_limits_eos_and_cleanup_after_selection_failure() {
         config,
         prefill_chunk_size: 256,
         cuda_graph: crate::CudaGraphMode::None,
+        cache_token_limit: None,
     };
-    for (limit, expected) in [(0, vec![]), (1, vec![2]), (4, vec![2])] {
+    for (limit, expected) in [(0, vec![]), (1, vec![1]), (4, vec![1])] {
         let before = model.resets;
         let actual = token_generation::generate(
             &mut model,
@@ -232,7 +235,7 @@ fn gpu_generation_preserves_limits_eos_and_cleanup_after_selection_failure() {
         assert_eq!(model.resets, before + 2);
     }
     let mut immediate_eos = config.clone();
-    immediate_eos.eos_token_ids = vec![2];
+    immediate_eos.eos_token_ids = vec![1];
     assert!(
         token_generation::generate(
             &mut model,
@@ -272,6 +275,6 @@ fn gpu_generation_preserves_limits_eos_and_cleanup_after_selection_failure() {
             &mut sampler
         )
         .unwrap(),
-        [2]
+        [1]
     );
 }

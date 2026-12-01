@@ -19,25 +19,74 @@ pub use moe::{
     moe_prefill_capacity, moe_prefill_capacity_for_tile,
 };
 
+mod fp8;
+mod fp8_moe;
+pub use fp8::{
+    Fp8DecodeKernel, Fp8Output, Fp8PrefillHardware, Fp8PrefillKernel,
+    Fp8PrefillProfile, Fp8TmaOutputRole, Fp8TmaProfile, PreparedFp8Tma,
+    launch_fp8_decode, launch_fp8_projection, launch_fp8_quantize,
+    launch_fp8_quantize_silu, prepare_fp8_prefill,
+};
+pub use fp8_moe::{Fp8MoeConfig, Fp8MoeKernel, Fp8MoeLaunch, launch_fp8_moe};
+
 mod greedy;
 pub use greedy::{GreedyDType, greedy_argmax_workspace_words, launch_greedy_argmax};
 mod decode;
 pub use decode::{
-    launch_decode_attention, launch_decode_attention_prepare,
-    launch_decode_elementwise, launch_decode_rope,
+    DecodeAttentionExecution, DecodeAttentionProfile, DecodeAttentionStorage,
+    DecodeKvLayout, decode_attention_max_splits, fused_attention_context_limit,
+    launch_attention_bf16_storage, launch_attention_storage, launch_decode_attention,
+    launch_decode_attention_prepare, launch_decode_elementwise, launch_decode_rope,
+};
+mod flashinfer;
+pub use flashinfer::FlashInferGeneration;
+pub use flashinfer::{
+    FlashInferAttention, FlashInferGdn, FlashInferMoe, FlashInferMoeLayout,
+    FlashInferMoeShape, FlashInferMoeWorkspace,
 };
 mod gdn_prefill;
+mod prefill;
 pub use gdn_prefill::{
-    launch_gdn_prefill_norm, launch_gdn_prefill_prepare, launch_gdn_prefill_recurrence,
+    GdnBlockGates, GdnPrefillWarps, PreparedGdnDirect, PreparedGdnPanel,
+    bf16_gdn_b64_scratch_words, gdn_block_output_words, launch_bf16_gdn_b64,
+    launch_bf16_gdn_b64_inplace, launch_gdn_block, launch_gdn_prefill_legacy_projected,
+    launch_gdn_prefill_norm, launch_gdn_prefill_norm_strided_z,
+    launch_gdn_prefill_norm_strided_z_warp, launch_gdn_prefill_prepare,
+    launch_gdn_prefill_projected, launch_gdn_prefill_projected_gates,
+    launch_gdn_prefill_recurrence, launch_gdn_prefill_recurrence_warps,
+    launch_gdn_prefill_strided_norm_quant,
+};
+pub use prefill::{
+    PreparedPrefillPvTma, launch_append_prefill_value,
+    launch_fused_prefill_attention_bf16, launch_paged_prefill_prepare,
+    launch_paged_prefill_to_linear_kv, launch_prefill_attention_gate,
+    launch_prefill_attention_probabilities, launch_prefill_mask, launch_prefill_rotary,
+    launch_prefill_rotary_bf16_layout,
 };
 
-/// Enqueues four-tap BF16 depthwise prefill convolution, before activation.
+/// Selects the four-tap GDN prefill convolution's product and output precision.
+/// The caller selects an activated mode when the consumer expects filtered Q/K/V
+/// after SiLU, or a raw BF16 sum for a separate activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Bf16GdnConvolution {
+    /// FP32 products and sum followed by a BF16 store.
+    Filtered = 0,
+    /// BF16 products and FP32 sum/SiLU for the FP8 reference contract.
+    ReferenceSilu = 1,
+    /// FP32 products, sum and SiLU followed by a single BF16 store.
+    Silu = 2,
+}
+
+/// Enqueues four-tap BF16 depthwise prefill convolution.
 ///
 /// # Safety
 /// Inputs/history are read-only BF16 [1,C,T]/[1,C,4] views with the supplied
 /// nonnegative element strides; weights are contiguous [C,1,4]. Pointers include
 /// storage offsets and must cover every strided access. Output is a disjoint
-/// writable C*T BF16 allocation. Dimensions satisfy C>0, T>1, C*T<=i32::MAX.
+/// writable C*T BF16 allocation. C>0, T>=1 and C*T<=i32::MAX; T=1 requires
+/// `Bf16GdnConvolution::ReferenceSilu`. `token_major` selects packed [1,T,C]
+/// output for the chosen arithmetic mode. Otherwise output is packed [1,C,T].
 /// All buffers belong to the supplied CUDA stream's device; pointer guards must
 /// survive enqueue, and stream ordering must preserve their execution lifetimes.
 #[allow(clippy::too_many_arguments)]
@@ -53,6 +102,8 @@ pub unsafe fn launch_bf16_gdn_prefill_convolution(
     history_channel_stride: i64,
     history_token_stride: i64,
     stream: *mut core::ffi::c_void,
+    mode: Bf16GdnConvolution,
+    token_major: bool,
 ) -> Result<(), LaunchError> {
     // SAFETY: The caller upholds the documented storage and stream contract.
     let code = unsafe {
@@ -68,6 +119,8 @@ pub unsafe fn launch_bf16_gdn_prefill_convolution(
             history_channel_stride,
             history_token_stride,
             stream,
+            mode as i32,
+            i32::from(token_major),
         )
     };
     if code == 0 {
@@ -90,16 +143,15 @@ pub enum RmsNormDType {
     BF16 = 1,
 }
 
-/// Upper bound on each thread's RMSNorm memory access, selected before execution.
-/// These portable widths are supported by the compiled CUDA kernels; this is not
-/// a GPU-reported SIMD width or a claim about the fastest width on every device.
+/// Exact RMSNorm access width, or layout-based selection before launch.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 #[repr(i32)]
 pub enum RmsNormVectorBytes {
+    #[default]
+    Auto = -1,
     Scalar = 0,
     Bytes4 = 4,
     Bytes8 = 8,
-    #[default]
     Bytes16 = 16,
 }
 
@@ -152,6 +204,17 @@ pub enum SiluAndMulDType {
     F32 = 0,
     /// BFloat16 packed input and output with FP32 activation arithmetic.
     BF16 = 1,
+}
+
+/// Preferred vector width for packed dense BF16 prefill.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i32)]
+pub enum SiluAndMulBf16Prefill {
+    /// Use 16-byte transfers when the live view is aligned.
+    Vector8 = 8,
+    /// Try 16 elements per thread on a qualified device. Blackwell can transfer
+    /// all 32 bytes together, while Hopper splits the transfer.
+    Vector16 = 16,
 }
 
 /// Error returned when the native CUDA launcher rejects a launch.
@@ -215,8 +278,47 @@ pub unsafe fn launch_centered_rms_norm(
             epsilon,
             dtype,
             stream,
-            RmsNormVectorBytes::Bytes16,
+            RmsNormVectorBytes::Auto,
         )
+    }
+}
+
+/// Enqueues FP8 prefill's strided D256 query normalization into packed BF16.
+///
+/// # Safety
+/// The BF16 input covers `(rows - 1) * 512 + 256` elements. The output covers
+/// `rows * 256` packed BF16 elements and is disjoint from the input and the
+/// 256 weights of `weight_dtype`. The allocations must be appropriately aligned
+/// on the stream's device and remain valid until the queued work finishes.
+/// Retain stream-synchronization guards through enqueue.
+pub unsafe fn launch_strided_prefill_q_rms_norm(
+    input: *const core::ffi::c_void,
+    weight: *const core::ffi::c_void,
+    output: *mut core::ffi::c_void,
+    rows: i32,
+    epsilon: f32,
+    weight_dtype: RmsNormDType,
+    stream: *mut core::ffi::c_void,
+) -> Result<(), LaunchError> {
+    // SAFETY: The caller owns the validated query view and output storage.
+    let code = unsafe {
+        cuda_ffi::tau_launch_strided_prefill_q_rms_norm(
+            input,
+            weight,
+            output,
+            rows,
+            epsilon,
+            weight_dtype as i32,
+            stream,
+        )
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(LaunchError {
+            code,
+            kernel: "strided prefill query RMSNorm",
+        })
     }
 }
 
@@ -310,6 +412,83 @@ pub unsafe fn launch_fused_residual_rms_norm(
     }
 }
 
+/// Normalizes an FP32 decoder residual into BF16 using centered BF16 weights.
+/// For a mixed-precision residual addition, pass a BF16 branch and a separate
+/// FP32 residual destination. Passing both as null emits only the normalized
+/// output. The caller retains the sum for subsequent decoder operations.
+///
+/// # Safety
+/// All non-null pointers must be naturally aligned device pointers on the
+/// supplied stream's device. Input, output and any branch or residual destination
+/// contain `rows * columns` elements. Weight contains `columns` BF16 elements.
+/// Distinct outputs must each be disjoint from all inputs and from one another.
+/// Allocations and stream guards must survive through asynchronous enqueue.
+#[allow(clippy::too_many_arguments)]
+pub unsafe fn launch_fp32_residual_rms_norm(
+    input: *const core::ffi::c_void,
+    branch: *const core::ffi::c_void,
+    weight: *const core::ffi::c_void,
+    residual_output: *mut core::ffi::c_void,
+    output: *mut core::ffi::c_void,
+    rows: i32,
+    columns: i32,
+    epsilon: f32,
+    stream: *mut core::ffi::c_void,
+    preferred_bytes: RmsNormVectorBytes,
+) -> Result<(), LaunchError> {
+    // SAFETY: The caller upholds the layouts, lifetimes and stream contract.
+    let code = unsafe {
+        cuda_ffi::tau_launch_fp32_residual_rms_norm(
+            input,
+            branch,
+            weight,
+            residual_output,
+            output,
+            rows,
+            columns,
+            epsilon,
+            stream,
+            preferred_bytes as i32,
+        )
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(LaunchError {
+            code,
+            kernel: "FP32 residual RMSNorm",
+        })
+    }
+}
+
+/// Adds a BF16 sublayer output into a new FP32 residual destination. The
+/// decoder uses this after the feed-forward block when normalization is separate.
+///
+/// # Safety
+/// Pointers must remain live on the stream's device until the launch completes.
+/// Input and output contain `count` FP32 elements and branch contains the same
+/// number of BF16 elements. The output must be disjoint from both inputs.
+pub unsafe fn launch_fp32_residual_add(
+    input: *const core::ffi::c_void,
+    branch: *const core::ffi::c_void,
+    output: *mut core::ffi::c_void,
+    count: i32,
+    stream: *mut core::ffi::c_void,
+) -> Result<(), LaunchError> {
+    // SAFETY: The caller upholds the layouts, lifetimes and stream contract.
+    let code = unsafe {
+        cuda_ffi::tau_launch_fp32_residual_add(input, branch, output, count, stream)
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(LaunchError {
+            code,
+            kernel: "FP32 residual add",
+        })
+    }
+}
+
 /// Enqueues fused `SiLU(gate) * up` for a packed gate/up tensor.
 ///
 /// The input contains `rows` contiguous vectors with `columns * 2` elements.
@@ -352,13 +531,51 @@ pub unsafe fn launch_silu_and_mul(
     }
 }
 
+/// Enqueues SwiGLU for a dense BF16 prefill caller with a qualified device.
+/// Selects aligned vectors for the live geometry and retains the scalar
+/// kernel for single rows or views that cannot use vector transfers.
+///
+/// # Safety
+/// Input is packed BF16 [rows, 2 * columns] with gate and up halves.
+/// Output is a disjoint, writable BF16 [rows, columns] allocation. Both
+/// buffers belong to the stream's device and remain live until it completes.
+pub unsafe fn launch_silu_and_mul_bf16_prefill(
+    input: *const core::ffi::c_void,
+    output: *mut core::ffi::c_void,
+    rows: i32,
+    columns: i32,
+    preference: SiluAndMulBf16Prefill,
+    stream: *mut core::ffi::c_void,
+) -> Result<(), LaunchError> {
+    // SAFETY: The caller owns the validated views and their stream lifetime.
+    let code = unsafe {
+        cuda_ffi::tau_launch_silu_and_mul_bf16_prefill(
+            input,
+            output,
+            rows,
+            columns,
+            preference as i32,
+            stream,
+        )
+    };
+    if code == 0 {
+        Ok(())
+    } else {
+        Err(LaunchError {
+            code,
+            kernel: "BF16 prefill SwiGLU",
+        })
+    }
+}
+
 /// Enqueues stateful single-token Gated DeltaNet decode with BF16 input/output.
 ///
 /// `qkvz` contains the packed projected Q/K/V/Z vector and `ba` contains packed
 /// beta/decay projections. The launcher updates the BF16 convolution history and
 /// FP32 recurrent matrix in place, writes the fused gated-normalization result,
 /// and leaves all operations asynchronous on `stream`. `negative_a` and
-/// `norm_weight` contain FP32 parameters; projections, convolution weights,
+/// normalization uses BF16/F32 gains selected by norm_bf16. Projections and
+/// convolution weights
 /// `dt_bias`, convolution history, the convolved Q/K/V buffer, and output are BF16.
 /// For 128x128 heads, `recurrence_output` is a separate BF16 scratch buffer of
 /// `num_value_heads * value_head_dim` elements, retained across calls/replays.
@@ -377,7 +594,7 @@ pub unsafe fn launch_fused_bf16_gated_delta_net_decode(
     conv_weight: *const core::ffi::c_void,
     dt_bias: *const core::ffi::c_void,
     negative_a: *const core::ffi::c_void,
-    norm_weight: *const f32,
+    norm_weight: *const core::ffi::c_void,
     conv_state: *mut core::ffi::c_void,
     recurrent_state: *mut core::ffi::c_void,
     convolved_qkv: *mut core::ffi::c_void,
@@ -390,6 +607,8 @@ pub unsafe fn launch_fused_bf16_gated_delta_net_decode(
     key_head_dim: i32,
     value_head_dim: i32,
     epsilon: f32,
+    norm_bf16: i32,
+    reference_products: i32,
     reference_reduction: i32,
     stream: *mut core::ffi::c_void,
 ) -> Result<(), LaunchError> {
@@ -415,6 +634,8 @@ pub unsafe fn launch_fused_bf16_gated_delta_net_decode(
             key_head_dim,
             value_head_dim,
             epsilon,
+            norm_bf16,
+            reference_products,
             reference_reduction,
             stream,
         )

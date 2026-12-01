@@ -24,7 +24,12 @@ fn routes_tokens_and_adds_gated_shared_expert() {
         ("shared_expert_gate.weight".to_owned(), zero_gate),
     ]);
     let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-    let moe = SparseMoeBlock::new(&valid_config(), false, vb).unwrap();
+    let moe = SparseMoeBlock::new(
+        &valid_config(),
+        crate::ModelLoadOptions::default().with_optimize_kernel(false),
+        vb,
+    )
+    .unwrap();
     let input = Tensor::new(&[[[1f32, 0.0], [0.0, 1.0]]], &device).unwrap();
 
     let output = moe.forward(&input).unwrap().to_vec3::<f32>().unwrap();
@@ -63,7 +68,12 @@ fn routes_tokens_through_packed_experts() {
     let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
     let mut config = valid_config();
     config.weight_layout = SparseMoeWeightLayout::Packed;
-    let moe = SparseMoeBlock::new(&config, false, vb).unwrap();
+    let moe = SparseMoeBlock::new(
+        &config,
+        crate::ModelLoadOptions::default().with_optimize_kernel(false),
+        vb,
+    )
+    .unwrap();
     let input = Tensor::new(&[[[1f32, 0.0], [0.0, 1.0]]], &device).unwrap();
 
     let output = moe.forward(&input).unwrap().to_vec3::<f32>().unwrap();

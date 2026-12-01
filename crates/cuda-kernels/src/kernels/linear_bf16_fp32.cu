@@ -43,10 +43,10 @@ __global__ void linear_fp32(const void* input_arg,
 
 // Each tile reads its expert from the device worklist. Gate/up gathers token
 // rows through assignment slots; down reads grouped activations and scatters
-// weighted results back to canonical token/rank order before BF16 storage.
+// FP32 weighted results back to canonical token/rank order.
 template<bool Down>
 __global__ void grouped(const __nv_bfloat16* input, const __nv_bfloat16* weights,
-    const float* routes, const int* slots, const int* tiles, __nv_bfloat16* output,
+    const float* routes, const int* slots, const int* tiles, void* output,
     int tokens, int capacity, int columns, int inner, int* receipt) {
     using namespace tau_moe;
     if (receipt && blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
@@ -61,7 +61,7 @@ __global__ void grouped(const __nv_bfloat16* input, const __nv_bfloat16* weights
             for (int i = threadIdx.x; i < 256; i += 32) {
                 int row = row_start + i / Tile, column = column_start + i % Tile;
                 if (row < capacity && column < columns)
-                    output[(size_t)row * columns + column] = __float2bfloat16_rn(0.f);
+                    static_cast<__nv_bfloat16*>(output)[(size_t)row * columns + column] = __float2bfloat16_rn(0.f);
             }
         }
         return;
@@ -78,13 +78,13 @@ __global__ void grouped(const __nv_bfloat16* input, const __nv_bfloat16* weights
             int slot = slots[row];
             if (expert >= 0 && slot < tokens * TopK) {
                 float weight = routes[(slot / TopK) * 2 * TopK + TopK + slot % TopK];
-                output[(size_t)slot * columns + column] = __float2bfloat16_rn(
-                    __fmul_rn(result[i], weight));
+                static_cast<float*>(output)[(size_t)slot * columns + column] =
+                    __fmul_rn(result[i], weight);
             }
         } else {
             // Initialize unused capacity too: the shared SiLU primitive processes
             // a fixed retained extent without reading device counts on the host.
-            output[(size_t)row * columns + column] = __float2bfloat16_rn(
+            static_cast<__nv_bfloat16*>(output)[(size_t)row * columns + column] = __float2bfloat16_rn(
                 result[i]);
         }
     }
@@ -130,7 +130,7 @@ extern "C" int tau_launch_linear_weighted_store(const float* input,
 }
 
 // A fixed grid consumes GPU-built expert tile metadata; no per-expert launch or
-// count readback is needed. Down's output is weighted canonical [T*8,N].
+// count readback is needed. Down's output is FP32 in canonical [T*8,N] token/rank order.
 extern "C" int tau_launch_linear_bf16_fp32_grouped(const void* input,
     const void* weights, const float* routes, const int* slots, const int* tiles,
     void* output, int tokens, int capacity, int columns, int inner, int down,
@@ -142,9 +142,9 @@ extern "C" int tau_launch_linear_bf16_fp32_grouped(const void* input,
     dim3 grid((columns + 15LL) / 16, capacity / 16);
     if (down) grouped<true><<<grid,32,0,(cudaStream_t)stream>>>(
         (const __nv_bfloat16*)input,(const __nv_bfloat16*)weights,routes,slots,tiles,
-        (__nv_bfloat16*)output,tokens,capacity,columns,inner,receipt);
+        output,tokens,capacity,columns,inner,receipt);
     else grouped<false><<<grid,32,0,(cudaStream_t)stream>>>(
         (const __nv_bfloat16*)input,(const __nv_bfloat16*)weights,routes,slots,tiles,
-        (__nv_bfloat16*)output,tokens,capacity,columns,inner,receipt);
+        output,tokens,capacity,columns,inner,receipt);
     return (int)cudaGetLastError();
 }

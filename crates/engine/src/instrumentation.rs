@@ -12,7 +12,7 @@ pub(crate) fn start_request(
     options: EngineOptions,
     device: &candle::Device,
     eos_token_ids: &[u32],
-) -> InferenceMetrics {
+) -> Result<InferenceMetrics, crate::InferenceError> {
     InferenceMetrics::start(
         RequestMetadata {
             model,
@@ -29,6 +29,9 @@ pub(crate) fn start_request(
             .with_vram_metrics(options.vram_metrics()),
         device,
     )
+    .map_err(|error| {
+        crate::InferenceError::Backend(format!("VRAM measurement failed: {error}"))
+    })
 }
 
 #[cfg(test)]

@@ -13,7 +13,9 @@ path = "src/lib.rs"
 candle = { package = "candle-core", version = "0.11.0", features = ["cuda"] }
 candle-nn = { version = "0.11.0", features = ["cuda"] }
 candle-transformers = { version = "0.11.0", features = ["cuda"] }
-half = "2"
+half = { version = "2", features = ["bytemuck"] }
+float8 = { version = "0.7", features = ["bytemuck"] }
+memchr = "2"
 memmap2 = "0.9"
 safetensors = "0.8.0"
 serde = { version = "1", features = ["derive"] }

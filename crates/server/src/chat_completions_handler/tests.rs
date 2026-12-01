@@ -97,20 +97,19 @@ fn parses_max_tokens() {
     assert_eq!(request.max_tokens, Some(3));
 }
 
-/// Verifies that `max_completion_tokens` takes precedence over `max_tokens`.
-///
-/// The test supplies both OpenAI token-limit spellings and expects the newer
-/// completion-specific field to win. It fails if precedence changes.
+/// Rejects incompatible OpenAI token limits before inference.
 #[test]
-fn prefers_max_completion_tokens() {
-    let request = parse_chat_completion_request(concat!(
+fn rejects_conflicting_token_limits() {
+    let error = parse_chat_completion_request(concat!(
         r#"{"model":"tau-loopback","#,
         r#""max_tokens":3,"max_completion_tokens":5,"#,
         r#""messages":[{"role":"user","content":"hi"}]}"#,
     ))
-    .unwrap();
+    .unwrap_err();
 
-    assert_eq!(request.max_tokens, Some(5));
+    assert!(
+        matches!(error, ChatCompletionError::BadRequest(message) if message.contains("must agree"))
+    );
 }
 
 /// Verifies that zero token limits are rejected.
@@ -150,10 +149,46 @@ fn serializes_stream_finish_reason() {
         ChatCompletion::new("hello", 12, 3, tau_engine::ChatFinishReason::Length);
 
     let metadata = new_chat_response_metadata();
-    let response = openai_chat_completion_stream("test-model", &completion, &metadata);
+    let response =
+        openai_chat_completion_stream("test-model", &completion, &metadata, false);
 
     assert!(response.contains(r#""finish_reason":"length""#));
     assert!(response.ends_with("data: [DONE]\n\n"));
+    assert!(!response.contains(r#""usage""#));
+}
+
+/// An explicit usage request adds one empty-choices chunk just before DONE.
+#[test]
+fn serializes_requested_stream_usage() {
+    let body = r#"{"model":"test-model","messages":[{"role":"user","content":"hi"}],"stream":true,"stream_options":{"include_usage":true}}"#;
+    let request = parse_chat_completion_request(body).unwrap();
+    assert!(request.include_stream_usage);
+    assert!(
+        parse_chat_completion_request(
+            &body.replace(r#""stream":true"#, r#""stream":false"#)
+        )
+        .is_err()
+    );
+    let completion =
+        ChatCompletion::new("hello", 12, 3, tau_engine::ChatFinishReason::Length);
+    let response = openai_chat_completion_stream(
+        &request.model,
+        &completion,
+        &new_chat_response_metadata(),
+        request.include_stream_usage,
+    );
+    let events = response
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .collect::<Vec<_>>();
+    assert_eq!(events.len(), 5);
+    assert_eq!(events[4], "[DONE]");
+    let final_event: serde_json::Value = serde_json::from_str(events[3]).unwrap();
+    assert_eq!(final_event["choices"], serde_json::json!([]));
+    assert_eq!(
+        final_event["usage"],
+        serde_json::json!({"prompt_tokens": 12, "completion_tokens": 3, "total_tokens": 15})
+    );
 }
 
 /// Verifies response ids are unique and creation times are Unix timestamps.

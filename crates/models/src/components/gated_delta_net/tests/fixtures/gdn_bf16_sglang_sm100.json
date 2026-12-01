@@ -1,0 +1,99 @@
+{
+  "scope": "Private validation fixture. No reference implementation code or runtime dependency.",
+  "fixture": "gdn_bf16_sglang_sm100.safetensors",
+  "sha256": "544438e048d76dd284422d1248de7a1badf33a30bff1acc715fc9d0fee138162",
+  "reference": {
+    "hub_model": "Qwen/Qwen3.5-4B",
+    "hub_revision": "851bf6e806efd8d0a36b00ddf55e13ccb7b8cd0a",
+    "model_license": "Apache-2.0",
+    "gpu": "NVIDIA B200, GPU-57a99e86-88d5-1ecb-222f-d70cc17abfed, 10.0, 580.196.07",
+    "packages": {
+      "sglang": "0.5.22",
+      "torch": "2.14.1",
+      "transformers": "5.19.0",
+      "numpy": "2.3.5",
+      "triton": "3.8.0",
+      "flashinfer-python": "0.7.1"
+    },
+    "source_sha256": {
+      "srt/models/qwen3_5.py": "e3ced2f65d5fb8afa839c6550ab8f38f9b0d659a01c41d99516496438a6b2439",
+      "srt/layers/sampler.py": "98a36e61762f5b1b1ae06666c5a42f126e8bca1cec7d5b5fa63b32f9ebe75c1d",
+      "srt/sampling/custom_logit_processor.py": "e490093f004e8ae8364d3b2259747c9c999854557d9aa4370b54a1d1b904a4bb"
+    },
+    "command": [
+      "/home/ubuntu/sglang/.venv/bin/sglang",
+      "serve",
+      "/home/ubuntu/models/Qwen3.5-4B",
+      "--served-model-name",
+      "Qwen3.5-4B",
+      "--host",
+      "127.0.0.1",
+      "--port",
+      "18081",
+      "--dtype",
+      "bfloat16",
+      "--tokenizer-path",
+      "/home/ubuntu/models/Qwen3.5-4B",
+      "--context-length",
+      "4096",
+      "--max-running-requests",
+      "1",
+      "--max-total-tokens",
+      "4096",
+      "--mem-fraction-static",
+      "0.75",
+      "--chunked-prefill-size",
+      "256",
+      "--disable-radix-cache",
+      "--language-only",
+      "--cuda-graph-backend-prefill",
+      "disabled",
+      "--cuda-graph-backend-decode",
+      "disabled",
+      "--linear-attn-backend",
+      "triton",
+      "--enable-custom-logit-processor",
+      "--linear-attn-prefill-backend",
+      "triton",
+      "--random-seed",
+      "0"
+    ],
+    "case": "case-02-255"
+  },
+  "convolution": {
+    "layer": 0,
+    "coordinates": [
+      {
+        "token_index": 0,
+        "channel": 5253
+      },
+      {
+        "token_index": 1,
+        "channel": 4264
+      },
+      {
+        "token_index": 32,
+        "channel": 5460
+      },
+      {
+        "token_index": 254,
+        "channel": 6209
+      }
+    ],
+    "source": "/home/ubuntu/benchmark-setup/parity/triage-bf16-4b/sglang-prefill-observed/model-trace/step-0",
+    "input_sha256": "e24d1e9002a109b744f4a6b8920ad01e72c8992448d54e0051f8d57d9953aff8",
+    "output_sha256": "dfc265612efd65c203dbfcfbe62264d7e96149819ec64d9dbb8d05b84dc7e18e",
+    "contract": "BF16 rounded products, FP32 accumulation and SiLU, BF16 output. Keep raw history."
+  },
+  "gated_norm": {
+    "layer": 0,
+    "decode_step": 1,
+    "value_head": 15,
+    "epsilon": 1e-06,
+    "source": "/home/ubuntu/benchmark-setup/parity/triage-bf16-4b/sglang-eager/model-trace/step-1",
+    "readout_sha256": "ace575a68e6c5e42306a22b9ad2cf3710fb143b2a6d4525234d4a919ad039107",
+    "gate_sha256": "911fda973e06b7e8e83beae1340627083e81026a2267b2905cca11eae66687e3",
+    "output_sha256": "aec656a9e35dc676bccb5a93961e6c7a9697e602cc7beee44a51c6f11262e529",
+    "contract": "BF16 gain storage, FP32 RMSNorm and SiLU, BF16 output."
+  }
+}

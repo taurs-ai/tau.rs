@@ -1,9 +1,63 @@
-//! Component parity and execution coverage before changing ordinary prefill.
-use super::*;
+//! Native grouped prefill precision, dispatch, and workspace coverage.
 
-/// Compare the candidate with the retained expert loop using non-tile-aligned
-/// projections and changing routes. Native calls must occur, including tails;
-/// reusing larger scratch must not change a later short result.
+use super::*;
+use crate::components::linear::linear_bf16_fp32;
+use crate::components::mlp::cuda::silu_and_mul_cuda;
+
+/// Builds canonical FP32 FC2 contributions one expert at a time. The fused
+/// FC1 tile rounds the gated result to BF16 for FC2. Separate FC1 and SwiGLU
+/// launches also round the gate/up projection before the activation.
+fn reference_contributions(
+    block: &SparseMoeBlock,
+    input: &Tensor,
+    fused_fc1: bool,
+) -> CandleResult<Tensor> {
+    let (_, tokens, hidden) = input.dims3()?;
+    let input = input.reshape((tokens, hidden))?;
+    let plan = block.router.reference_plan(&block.router.logits(&input)?)?;
+    let (_, top_k) = plan.geometry();
+    let (gate_up, down) = block.experts.packed_weights().unwrap();
+    let intermediate = down.dim(2)?;
+    let mut staged =
+        Tensor::zeros((tokens * top_k, hidden), DType::F32, input.device())?;
+    for expert in 0..gate_up.dim(0)? {
+        let (rows, weights) = plan.for_expert(expert);
+        if rows.is_empty() {
+            continue;
+        }
+        let indices = Tensor::new(rows, input.device())?;
+        let projected = linear_bf16_fp32(
+            &input.index_select(&indices, 0)?,
+            &gate_up.narrow(0, expert, 1)?.squeeze(0)?,
+        )?;
+        let activated = if fused_fc1 {
+            let gate = projected.narrow(1, 0, intermediate)?;
+            let up = projected.narrow(1, intermediate, intermediate)?;
+            let denominator = (gate.neg()?.exp()? + 1.0)?;
+            ((gate / denominator)? * up)?.to_dtype(DType::BF16)?
+        } else {
+            silu_and_mul_cuda(&projected.to_dtype(DType::BF16)?, None)?
+        };
+        let projected =
+            linear_bf16_fp32(&activated, &down.narrow(0, expert, 1)?.squeeze(0)?)?;
+        let weights = Tensor::new(weights, input.device())?.reshape((rows.len(), 1))?;
+        let slots = Tensor::new(plan.slots_for_expert(expert), input.device())?;
+        staged = staged.index_add(&slots, &projected.broadcast_mul(&weights)?, 0)?;
+    }
+    staged.reshape((tokens, top_k, hidden))
+}
+
+/// Reduces the weighted contributions in route-rank order before the BF16 store.
+fn combine_reference(staged: &Tensor) -> CandleResult<Tensor> {
+    let (tokens, top_k, hidden) = staged.dims3()?;
+    let mut output = Tensor::zeros((tokens, hidden), DType::F32, staged.device())?;
+    for rank in 0..top_k {
+        output = (&output + staged.narrow(1, rank, 1)?.squeeze(1)?)?;
+    }
+    output.to_dtype(DType::BF16)
+}
+
+/// Checks non-aligned projections, changing routes, and reuse across tails.
 fn check_grouped(
     tokens_to_check: &[usize],
     clone_each: bool,
@@ -69,7 +123,11 @@ fn check_grouped_config(
     };
     let block = SparseMoeBlock::new(
         &config,
-        true,
+        crate::ModelLoadOptions::default()
+            .with_optimize_kernel(true)
+            .with_native_moe_prefill(true)
+            .with_native_moe_decode(true)
+            .with_moe_prefill_config(Some(Default::default())),
         VarBuilder::from_tensors(tensors, DType::BF16, &device),
     )
     .unwrap()
@@ -87,17 +145,15 @@ fn check_grouped_config(
             .collect::<Vec<_>>()
     };
     let mut retained = None;
+    let fused_fc1 = tiles.gate_up().values() == [16, 64, 64, 4, 1];
     for &tokens in tokens_to_check {
         let mut data = values(tokens * h, 7);
         for token in 0..tokens {
             data[token * h] = [4., -4., 0.][token % 3];
         }
         let input = tensor(data, &[1, tokens, h]);
-        let expected = bits(
-            block
-                .forward_phase(&input, Execution::ReferencePrefill)
-                .unwrap(),
-        );
+        let contributions = reference_contributions(&block, &input, fused_fc1).unwrap();
+        let expected = bits(combine_reference(&contributions).unwrap());
         let runner = block
             .prefill_runner
             .as_ref()
@@ -110,7 +166,7 @@ fn check_grouped_config(
                 .unwrap(),
         );
         assert_eq!(runner.calls(), before + 1, "native path silently fell back");
-        assert_eq!(actual, expected, "token count {tokens}");
+        assert_eq!(actual, expected, "token count {tokens}, tiles {tiles:?}");
         assert_eq!(
             runner.executed_tiles(),
             [tiles.gate_up().values(), tiles.down().values()]
@@ -165,7 +221,13 @@ fn grouped_prefill_device_synchronization() {
 #[test]
 fn every_prefill_tile_matches_reference_and_executes_requested_kernels() {
     for tile in crate::MoePrefillTile::supported() {
-        check_grouped(&[1, 257, 1, 17, 33], true, tile);
+        let tokens = &[1, 257, 1, 17, 33];
+        if tile.values() == [16, 64, 64, 4, 1] {
+            let config = crate::MoePrefillConfig::new(tile, tile).unwrap();
+            check_grouped_config(tokens, true, config, 32, 64);
+        } else {
+            check_grouped(tokens, true, tile);
+        }
     }
 }
 

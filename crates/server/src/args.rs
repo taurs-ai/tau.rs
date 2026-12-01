@@ -3,24 +3,58 @@
 use crate::{device::DevicePreference, dtype::DTypePreference};
 use std::path::PathBuf;
 use tau_chat::ChatTemplateSelection;
+use tau_engine::GdnPrefillWarps;
 use tau_engine::{
-    AttentionBlockSize, CudaGraphMode, EngineOptions, MoeDecodeOptions,
+    AttentionBlockSize, CudaGraphMode, EngineOptions, Fp8DecodeAttentionConfig,
+    Fp8DecodeKernel, Fp8MoeConfig, Fp8MoeKernel, Fp8PrefillKernel, MoeDecodeOptions,
     MoeDecodeSelection, MoePrefillConfig, MoePrefillTile,
 };
 use tau_server::DEFAULT_LISTEN_ADDR;
 
-/// Parsed settings for the binary; runtime construction stays in the entry point.
+/// Owns parsed startup settings for model execution, the HTTP endpoint and
+/// diagnostics. The entry point validates the model and device, then passes
+/// `engine_options` to the engine builder. The builder resolves token limits
+/// and kernel choices before the server accepts requests.
 #[derive(Debug)]
 pub(super) struct ServerArgs {
     pub(super) model_path: Option<PathBuf>,
-    pub(super) chat_template: Option<PathBuf>,
+    pub(super) chat_template_file: Option<PathBuf>,
     pub(super) chat_template_name: Option<String>,
     pub(super) device: DevicePreference,
     pub(super) dtype: DTypePreference,
     pub(super) optimize_kernel: bool,
+    pub(super) fused_bf16_prefill_attention: bool,
+    pub(super) paged_dense_prefill_attention: bool,
+    pub(super) native_decode_attention: bool,
+    pub(super) shared_prefill_tile: bool,
     pub(super) cuda_graph: CudaGraphMode,
-    pub(super) prefill_chunk_size: usize,
-    pub(super) attention_block_size: AttentionBlockSize,
+    /// Maximum prompt tokens processed in one outer prefill chunk. The engine
+    /// processes longer admitted prompts in successive chunks.
+    pub(super) prefill_chunk_size: Option<usize>,
+    /// `--context-length` caps the KV tokens for one request. When omitted, it
+    /// defaults to 16,384, bounded by the checkpoint's context window.
+    /// The rendered prompt and generated tokens fed back into decode count
+    /// toward this limit. The final sampled token needs no KV slot.
+    /// The engine rejects requests that would exceed this limit before prefill.
+    pub(super) context_length: Option<usize>,
+    /// `--max-total-tokens` caps the shared KV budget and defaults to 16,384.
+    /// Startup requires the per-request context to fit this budget. For CUDA
+    /// hybrid models it also checks that available device memory can support
+    /// the requested pool. The serial server reserves each request's KV on
+    /// demand up to its context limit. Requests that would exceed the KV
+    /// budget fail before prefill.
+    pub(super) max_total_tokens: Option<usize>,
+    pub(super) native_gdn_prefill: bool,
+    /// Selects the hidden native BF16 expert prefill control for experiments.
+    pub(super) native_moe_prefill: bool,
+    /// Selects the hidden native BF16 routed decode reference.
+    pub(super) native_moe_decode: bool,
+    pub(super) attention_block_size: Option<AttentionBlockSize>,
+    pub(super) fp8_decode_attention: Fp8DecodeAttentionConfig,
+    pub(super) fp8_prefill_kernel: Option<Fp8PrefillKernel>,
+    pub(super) fp8_decode_kernel: Option<Fp8DecodeKernel>,
+    pub(super) gdn_prefill_warps: Option<GdnPrefillWarps>,
+    pub(super) fp8_moe_config: Option<Fp8MoeConfig>,
     pub(super) moe_prefill_config: Option<MoePrefillConfig>,
     pub(super) moe_decode_options: Option<MoeDecodeOptions>,
     pub(super) tracing: bool,
@@ -32,11 +66,11 @@ pub(super) struct ServerArgs {
 
 impl ServerArgs {
     /// Resolves startup preferences separately from model execution settings.
-    /// File precedence is applied by the source owner, so both requests remain
-    /// visible in selection logs and neither argument spelling changes policy.
+    /// The source owner chooses the active catalog and validates the requested
+    /// name. Both preferences remain visible in its selection logs.
     pub(super) fn chat_template_selection(&self) -> ChatTemplateSelection {
         let mut selection = ChatTemplateSelection::new();
-        if let Some(path) = &self.chat_template {
+        if let Some(path) = &self.chat_template_file {
             selection = selection.with_file(path);
         }
         if let Some(name) = &self.chat_template_name {
@@ -45,19 +79,46 @@ impl ServerArgs {
         selection
     }
 
-    /// Carries model runtime preferences from the CLI into the engine configuration.
+    /// Forwards CLI settings to the engine builder. Omitted token limits stay
+    /// optional until the builder can validate them against the loaded model.
     pub(super) fn engine_options(&self) -> EngineOptions {
-        EngineOptions::new()
+        let mut options = EngineOptions::new()
             .with_auto_kv_cache_budget(true)
+            .with_token_limits(self.context_length, self.max_total_tokens)
             .with_optimize_kernel(self.optimize_kernel)
+            .with_fused_bf16_prefill_attention(self.fused_bf16_prefill_attention)
+            .with_paged_dense_prefill_attention(self.paged_dense_prefill_attention)
+            .with_native_decode_attention(self.native_decode_attention)
+            .with_shared_prefill_tile(self.shared_prefill_tile)
             .with_cuda_graph(self.cuda_graph)
-            .with_prefill_chunk_size(self.prefill_chunk_size)
-            .with_attention_block_size(self.attention_block_size)
+            .with_native_gdn_prefill(self.native_gdn_prefill)
+            .with_native_moe_prefill(self.native_moe_prefill)
+            .with_native_moe_decode(self.native_moe_decode)
+            .with_fp8_decode_attention(self.fp8_decode_attention)
             .with_moe_prefill_config(self.moe_prefill_config)
             .with_moe_decode_options(self.moe_decode_options)
             .with_tracing(self.tracing)
             .with_metrics(self.metrics)
-            .with_vram_metrics(self.vram_metrics)
+            .with_vram_metrics(self.vram_metrics);
+        if let Some(size) = self.prefill_chunk_size {
+            options = options.with_prefill_chunk_size(size);
+        }
+        if let Some(size) = self.attention_block_size {
+            options = options.with_attention_block_size(size);
+        }
+        if let Some(kernel) = self.fp8_decode_kernel {
+            options = options.with_fp8_decode_kernel(kernel);
+        }
+        if let Some(warps) = self.gdn_prefill_warps {
+            options = options.with_gdn_prefill_warps(warps);
+        }
+        if let Some(config) = self.fp8_moe_config {
+            options = options.with_fp8_moe_config(config);
+        }
+        match self.fp8_prefill_kernel {
+            Some(kernel) => options.with_fp8_prefill_kernel(kernel),
+            None => options,
+        }
     }
 }
 
@@ -71,14 +132,30 @@ pub(super) fn parse_args(
     binary: &str,
 ) -> Result<ServerArgs, String> {
     let mut model_path = None;
-    let mut chat_template = None;
+    let mut chat_template_file = None;
     let mut chat_template_name = None;
     let mut device = DevicePreference::Auto;
     let mut dtype = DTypePreference::Auto;
     let mut optimize_kernel = true;
+    let mut fused_bf16_prefill_attention = true;
+    let mut paged_dense_prefill_attention = true;
+    let mut native_decode_attention = false;
+    let mut shared_prefill_tile = false;
     let mut cuda_graph = CudaGraphMode::None;
-    let mut prefill_chunk_size = EngineOptions::DEFAULT_PREFILL_CHUNK_SIZE;
-    let mut attention_block_size = AttentionBlockSize::default();
+    let mut prefill_chunk_size = None;
+    let mut context_length = None;
+    let mut max_total_tokens = None;
+    let mut native_gdn_prefill = false;
+    let mut native_moe_prefill = false;
+    let mut native_moe_decode = false;
+    let mut attention_block_size = None;
+    let mut fp8_prefill_kernel = None;
+    let mut fp8_decode_kernel = None;
+    let mut gdn_prefill_warps = None;
+    let mut fp8_attention_qk = "auto".to_owned();
+    let mut fp8_attention_pv = "auto".to_owned();
+    let mut fp8_moe_prefill = None;
+    let mut fp8_moe_decode = None;
     let mut moe_decode_up = None;
     let mut moe_decode_down = None;
     let mut moe_prefill_tile = None;
@@ -106,8 +183,8 @@ pub(super) fn parse_args(
                         .ok_or_else(|| usage(binary))?,
                 );
             }
-            "--chat-template" => {
-                chat_template = Some(PathBuf::from(
+            "--chat-template-file" => {
+                chat_template_file = Some(PathBuf::from(
                     args.next()
                         .filter(|v| !v.is_empty())
                         .ok_or_else(|| usage(binary))?,
@@ -124,7 +201,7 @@ pub(super) fn parse_args(
                 })?;
             }
             "--dtype" => {
-                // Handles --dtype auto|fp32|bf16
+                // Handles explicit checkpoint/runtime precision preferences.
                 let value = args.next().ok_or_else(|| usage(binary))?;
                 dtype = parse_dtype(&value, binary)?;
             }
@@ -149,10 +226,62 @@ pub(super) fn parse_args(
                 let value = args.next().ok_or_else(|| usage(binary))?;
                 optimize_kernel = parse_bool("--optimize-kernel", &value, binary)?;
             }
+            // Hidden startup control for comparing BF16 attention paths.
+            "--fused-prefill-attention" => {
+                let value = args.next().ok_or_else(|| usage(binary))?;
+                fused_bf16_prefill_attention = parse_bool(&arg, &value, binary)?;
+            }
+            "--paged-dense-prefill-attention" => {
+                let value = args.next().ok_or_else(|| usage(binary))?;
+                paged_dense_prefill_attention = parse_bool(&arg, &value, binary)?;
+            }
+            // Hidden opt-in for four-head staging within fused BF16 prefill.
+            "--shared-prefill-tile" => {
+                let value = args.next().ok_or_else(|| usage(binary))?;
+                shared_prefill_tile = parse_bool(&arg, &value, binary)?;
+            }
             // Select CUDA graph capture/replay for supported prefill and decode work.
             "--cuda-graph" => {
                 let value = args.next().ok_or_else(|| usage(binary))?;
                 cuda_graph = value.parse::<CudaGraphMode>()?;
+            }
+            "--fp8-decode-attention-qk-tile" | "--fp8-decode-attention-pv-tile" => {
+                // Hidden startup tuning: QK counts tokens, PV counts features.
+                // Keep automatic axes independent; validate before device setup.
+                let value = args.next().ok_or_else(|| usage(binary))?;
+                if arg == "--fp8-decode-attention-qk-tile" {
+                    fp8_attention_qk = value;
+                } else {
+                    fp8_attention_pv = value;
+                }
+            }
+            "--gdn-prefill-warps" => {
+                gdn_prefill_warps =
+                    Some(args.next().ok_or_else(|| usage(binary))?.parse()?);
+            }
+            "--fp8-prefill-kernel" => {
+                // Developer override for reproducible kernel comparisons. Keep
+                // parsing it without exposing tile choices in normal help.
+                fp8_prefill_kernel =
+                    Some(args.next().ok_or_else(|| usage(binary))?.parse()?);
+            }
+            "--fp8-decode-kernel" => {
+                // Hidden tuning control; normal serving resolves Auto once.
+                fp8_decode_kernel =
+                    Some(args.next().ok_or_else(|| usage(binary))?.parse()?);
+            }
+            "--fp8-moe-prefill-kernel" | "--fp8-moe-decode-kernel" => {
+                // Hidden phase controls for qualification; ordinary serving
+                // selects measured profiles without exposing tile details.
+                let value = args
+                    .next()
+                    .ok_or_else(|| usage(binary))?
+                    .parse::<Fp8MoeKernel>()?;
+                if arg == "--fp8-moe-prefill-kernel" {
+                    fp8_moe_prefill = Some(value);
+                } else {
+                    fp8_moe_decode = Some(value);
+                }
             }
             "--moe-decode-config" | "--moe-decode-down-config" => {
                 let value = args
@@ -177,18 +306,25 @@ pub(super) fn parse_args(
                 }
             }
             "--attention-block-size" => {
-                attention_block_size = args
-                    .next()
-                    .ok_or_else(|| usage(binary))?
-                    .parse::<AttentionBlockSize>()?;
+                attention_block_size = Some(
+                    args.next()
+                        .ok_or_else(|| usage(binary))?
+                        .parse::<AttentionBlockSize>()?,
+                );
             }
-            // Chunked prefill has two purposes:
-            // - Reduce peak temporary memory; the KV cache still grows with context.
-            // - Give eligible graph regions a fixed chunk shape for capture/replay.
-            // Short prompts and partial final chunks always run eagerly.
-            "--prefill-chunk-size" => {
+            // Hidden reference path for triage and numerical testing.
+            "--native-decode-attention" => native_decode_attention = true,
+            "--native-gdn-prefill" => native_gdn_prefill = true,
+            "--native-moe-prefill" => native_moe_prefill = true,
+            "--native-moe-decode" => native_moe_decode = true,
+            "--prefill-chunk-size" | "--context-length" | "--max-total-tokens" => {
                 let value = args.next().ok_or_else(|| usage(binary))?;
-                prefill_chunk_size = parse_prefill_chunk_size(&value, binary)?;
+                let size = Some(parse_token_count(&arg, &value, binary)?);
+                match arg.as_str() {
+                    "--context-length" => context_length = size,
+                    "--max-total-tokens" => max_total_tokens = size,
+                    _ => prefill_chunk_size = size,
+                }
             }
             "-h" | "--help" => {
                 println!("{}", usage(binary));
@@ -203,15 +339,17 @@ pub(super) fn parse_args(
                 }
                 chat_template_name = Some(value.to_owned());
             }
-            _ if arg.starts_with("--chat-template=") => {
-                let value = arg.strip_prefix("--chat-template=").unwrap();
+            _ if arg.starts_with("--chat-template-file=") => {
+                let value = arg
+                    .strip_prefix("--chat-template-file=")
+                    .expect("checked file prefix");
                 if value.is_empty() {
                     return Err(usage(binary));
                 }
-                chat_template = Some(PathBuf::from(value));
+                chat_template_file = Some(PathBuf::from(value));
             }
             _ if arg.starts_with("--dtype=") => {
-                // Handles --dtype=auto|fp32|bf16
+                // Equals-style precision uses the same validated preference.
                 let value = arg
                     .strip_prefix("--dtype=")
                     .expect("dtype prefix was checked");
@@ -223,15 +361,66 @@ pub(super) fn parse_args(
                     .expect("hyphenated optimize-kernel prefix was checked");
                 optimize_kernel = parse_bool("--optimize-kernel", value, binary)?;
             }
+            _ if arg.starts_with("--fused-prefill-attention=") => {
+                let (flag, value) = arg.split_once('=').unwrap();
+                fused_bf16_prefill_attention = parse_bool(flag, value, binary)?;
+            }
+            _ if arg.starts_with("--paged-dense-prefill-attention=") => {
+                let (flag, value) = arg.split_once('=').unwrap();
+                paged_dense_prefill_attention = parse_bool(flag, value, binary)?;
+            }
+            _ if arg.starts_with("--shared-prefill-tile=") => {
+                let (flag, value) = arg.split_once('=').unwrap();
+                shared_prefill_tile = parse_bool(flag, value, binary)?;
+            }
             _ if arg.starts_with("--cuda-graph=") => {
                 let value = arg.strip_prefix("--cuda-graph=").unwrap();
                 cuda_graph = value.parse::<CudaGraphMode>()?;
             }
-            _ if arg.starts_with("--prefill-chunk-size=") => {
-                prefill_chunk_size = parse_prefill_chunk_size(
-                    arg.strip_prefix("--prefill-chunk-size=").unwrap(),
-                    binary,
-                )?;
+            _ if arg.starts_with("--fp8-decode-attention-qk-tile=")
+                || arg.starts_with("--fp8-decode-attention-pv-tile=") =>
+            {
+                let (flag, value) = arg.split_once('=').unwrap();
+                if flag == "--fp8-decode-attention-qk-tile" {
+                    fp8_attention_qk = value.to_owned();
+                } else {
+                    fp8_attention_pv = value.to_owned();
+                }
+            }
+            _ if arg.starts_with("--gdn-prefill-warps=") => {
+                gdn_prefill_warps =
+                    Some(arg.strip_prefix("--gdn-prefill-warps=").unwrap().parse()?);
+            }
+            _ if arg.starts_with("--fp8-prefill-kernel=") => {
+                fp8_prefill_kernel =
+                    Some(arg.strip_prefix("--fp8-prefill-kernel=").unwrap().parse()?);
+            }
+            _ if arg.starts_with("--fp8-decode-kernel=") => {
+                fp8_decode_kernel =
+                    Some(arg.strip_prefix("--fp8-decode-kernel=").unwrap().parse()?);
+            }
+            _ if arg.starts_with("--fp8-moe-prefill-kernel=")
+                || arg.starts_with("--fp8-moe-decode-kernel=") =>
+            {
+                let (flag, value) = arg.split_once('=').unwrap();
+                let value = value.parse::<Fp8MoeKernel>()?;
+                if flag == "--fp8-moe-prefill-kernel" {
+                    fp8_moe_prefill = Some(value);
+                } else {
+                    fp8_moe_decode = Some(value);
+                }
+            }
+            _ if arg.starts_with("--prefill-chunk-size=")
+                || arg.starts_with("--context-length=")
+                || arg.starts_with("--max-total-tokens=") =>
+            {
+                let (flag, value) = arg.split_once('=').unwrap();
+                let size = Some(parse_token_count(flag, value, binary)?);
+                match flag {
+                    "--context-length" => context_length = size,
+                    "--max-total-tokens" => max_total_tokens = size,
+                    _ => prefill_chunk_size = size,
+                }
             }
             _ if arg.starts_with("--moe-decode-config=")
                 || arg.starts_with("--moe-decode-down-config=") =>
@@ -256,10 +445,11 @@ pub(super) fn parse_args(
                 }
             }
             _ if arg.starts_with("--attention-block-size=") => {
-                attention_block_size = arg
-                    .strip_prefix("--attention-block-size=")
-                    .unwrap()
-                    .parse::<AttentionBlockSize>()?;
+                attention_block_size = Some(
+                    arg.strip_prefix("--attention-block-size=")
+                        .unwrap()
+                        .parse::<AttentionBlockSize>()?,
+                );
             }
             _ => return Err(usage(binary)),
         }
@@ -275,6 +465,11 @@ pub(super) fn parse_args(
         }
     };
     let moe_decode_options = if moe_decode_up.is_some() || moe_decode_down.is_some() {
+        if !native_moe_decode {
+            return Err(
+                "MoE decode tuning options require --native-moe-decode".to_owned()
+            );
+        }
         Some(MoeDecodeOptions {
             gate_up: moe_decode_up.unwrap_or_default(),
             down: moe_decode_down.unwrap_or_default(),
@@ -284,14 +479,38 @@ pub(super) fn parse_args(
     };
     Ok(ServerArgs {
         model_path,
-        chat_template,
+        chat_template_file,
         chat_template_name,
         device,
         dtype,
         optimize_kernel,
+        fused_bf16_prefill_attention,
+        paged_dense_prefill_attention,
+        native_decode_attention,
+        shared_prefill_tile,
         cuda_graph,
         prefill_chunk_size,
+        context_length,
+        max_total_tokens,
+        native_gdn_prefill,
+        native_moe_prefill,
+        native_moe_decode,
         attention_block_size,
+        fp8_decode_attention: Fp8DecodeAttentionConfig::parse(
+            &fp8_attention_qk,
+            &fp8_attention_pv,
+        )?,
+        fp8_prefill_kernel,
+        fp8_decode_kernel,
+        gdn_prefill_warps,
+        fp8_moe_config: if fp8_moe_prefill.is_some() || fp8_moe_decode.is_some() {
+            Some(Fp8MoeConfig {
+                prefill: fp8_moe_prefill.unwrap_or_default(),
+                decode: fp8_moe_decode.unwrap_or_default(),
+            })
+        } else {
+            None
+        },
         moe_prefill_config,
         moe_decode_options,
         tracing,
@@ -303,14 +522,14 @@ pub(super) fn parse_args(
 }
 
 /// Parses a nonzero token count before model loading.
-fn parse_prefill_chunk_size(value: &str, binary: &str) -> Result<usize, String> {
+fn parse_token_count(flag: &str, value: &str, binary: &str) -> Result<usize, String> {
     value
         .parse::<usize>()
         .ok()
         .filter(|size| *size > 0)
         .ok_or_else(|| {
             format!(
-                "invalid --prefill-chunk-size value {value:?}; \
+                "invalid {flag} value {value:?}; \
                  expected a positive integer\n\n{}",
                 usage(binary)
             )
@@ -321,7 +540,7 @@ fn parse_prefill_chunk_size(value: &str, binary: &str) -> Result<usize, String> 
 fn parse_dtype(value: &str, binary: &str) -> Result<DTypePreference, String> {
     DTypePreference::parse(value).ok_or_else(|| {
         format!(
-            "invalid --dtype value {value:?}; expected auto, f32, or bf16\n\n{}",
+            "invalid --dtype value {value:?}; expected auto, f32, bf16, or fp8\n\n{}",
             usage(binary)
         )
     })
@@ -339,7 +558,7 @@ fn parse_bool(flag: &str, value: &str, binary: &str) -> Result<bool, String> {
     }
 }
 
-/// Builds the `tau-server` usage text for help and argument errors.
+/// Builds the public `tau-server` usage text for help and argument errors.
 ///
 /// The binary name is interpolated into the output string. The function performs no
 /// validation and cannot fail.
@@ -352,63 +571,31 @@ pub(super) fn usage(binary: &str) -> String {
 
 Model options:
   -m, --model PATH                Local safetensors model directory.
-  --chat-template PATH           Override the checkpoint's chat template with
-                                  a .jinja file. Default: checkpoint template.
-                                  Takes precedence over named selection.
+  --chat-template-file PATH      Load a .jinja file as the sole default template.
                                   Requires --model; Qwen3.5 dense/MoE only.
-  --chat-template-name NAME      Select a named checkpoint chat template.
+  --chat-template-name NAME      Select a name from the active template catalog.
                                   Collections default to their first entry.
-                                  Single strings ignore this setting.
                                   Requires --model; Qwen3.5 dense/MoE only.
   --hf-chat-template-name NAME   Alias for --chat-template-name.
   --device auto|gpu|cpu           Execution device. [default: auto]
                                   auto: CUDA GPU 0, falling back to CPU.
                                   gpu: require CUDA GPU 0; cpu: use CPU.
-  --dtype auto|f32|bf16           Model precision. [default: auto]
+  --dtype auto|f32|bf16|fp8       Model precision. [default: auto]
                                   auto: BF16 on GPU, F32 on CPU.
                                   BF16 requires compatible weights and CUDA.
+                                  FP8 requires an FP8 checkpoint and CUDA SM90+.
+                                  FP8 supports layer/full decode graphs;
+                                  Graph modes require complete prefill chunks.
 
 Execution options:
-  --optimize-kernel true|false    Prefer optimized kernels. [default: true]
-                                  false: use Candle reference kernels.
   --cuda-graph none|layer|full    CUDA graph policy. [default: none]
                                   none: disable capture and replay.
-                                  layer: graphs only within each layer, never
-                                  across layers; any layer may remain eager
-                                  when more appropriate or faster.
-                                  full: maximum useful, supported graph use;
-                                  may mix graph and eager execution. Does not
-                                  require capturing the whole forward pass.
-                                  Requires --model. Supported dense BF16 decode
-                                  can use one complete-forward graph; prefill
-                                  keeps layer graphs. Unsupported regions
-                                  execute eagerly.
-  --attention-block-size 32|64|128|256
-                                  Context tokens per prepared decode attention
-                                  tile, not CUDA threads per block. [default: {attention_block_size}]
-                                  Non-default sizes require CUDA/BF16 dense
-                                  Qwen3.5, optimized kernels and full graphs.
-  --moe-decode-config PROFILE     Gate/up decode: baseline, tiled:N,K,W,P,
-                                  mma8:N,K,W,P or auto:N,K,W_max,P.
-                                  Logical M=1; auto caps W and reports effective
-                                  settings; exact forms reject invalid W.
-                                  Omitted decode flags use device defaults.
-  --moe-decode-down-config PROFILE
-                                  Independent down profile. With one override,
-                                  the other projection uses baseline.
-                                  Explicit profiles require CUDA/BF16 MoE.
-  --moe-prefill-config M,N,K,W,S  Explicit grouped MoE prefill tile; W is warps,
-                                  S is pipeline stages. Default: device policy.
-                                  M=16|32, N=16|32|64, K=16|32|64|128,
-                                  W=1|2|4|8, S=1|2; static shared memory <=48 KiB.
-                                  W must divide (M/16)*(N/16).
-                                  Requires CUDA/BF16 MoE and optimized kernels.
-  --moe-prefill-down-config M,N,K,W,S
-                                  Override down projection; must share M.
-                                  Default: same as --moe-prefill-config.
-  --prefill-chunk-size N          Prefill chunk size in tokens. [default: {chunk_size}]
-                                  Must be positive. Full chunks may use graphs;
-                                  shorter chunks always execute eagerly.
+                                  layer: require the within-layer graph schedule.
+                                  full: require the full prefill graph schedule
+                                  and one complete forward graph for decode.
+                                  Requires --model and full prefill chunks.
+  --context-length N              Per-request cached tokens. [default: 16384, bounded by the model]
+  --max-total-tokens N            KV cache budget in tokens. [default: 16384]
 
 Logging options:
   --metrics                       Log live decode t/s to stderr. [default: off]
@@ -416,6 +603,8 @@ Logging options:
                                   Requires --model; independent of --tracing.
   --tracing                       Log numerical traces to stdout.
                                   Includes token IDs and logit checksums.
+                                  Enables graph capture/replay counters and
+                                  cold graph-capture timing/logs.
                                   Decode phases include CUDA-event timings
                                   and host setup/readback/selection spans.
                                   Adds diagnostic overhead; off for benchmarks.
@@ -440,8 +629,6 @@ Examples:
   {binary} --listen {listen_addr}"#,
         binary = binary,
         listen_addr = DEFAULT_LISTEN_ADDR,
-        chunk_size = EngineOptions::DEFAULT_PREFILL_CHUNK_SIZE,
-        attention_block_size = AttentionBlockSize::default(),
     )
 }
 

@@ -18,7 +18,7 @@ use tau_cuda_kernels::{
 };
 
 /// Selects greedy IDs on CUDA and caches the resources needed between calls.
-/// Unsupported contracts return None so the caller can use the CPU selector.
+/// CUDA logits must meet the sampler contract. Other devices use their own selector.
 #[derive(Default)]
 pub(crate) struct GpuGreedy {
     workspace: Option<CudaGreedyWorkspace>,
@@ -40,9 +40,8 @@ struct CudaGreedyWorkspace {
 }
 
 impl GpuGreedy {
-    /// Returns a GPU-selected ID, a visible backend error, or None for fallback.
-    /// NaNs/ordering/ties match `next_token_from_values` exactly. Empty vectors
-    /// and unsupported layouts/dtypes retain that function's existing behavior.
+    /// Returns a GPU-selected ID for supported CUDA logits or a backend error.
+    /// NaNs, ordering and ties match the host reference. `None` identifies CPU logits.
     pub(crate) fn select(
         &mut self,
         logits: &Tensor,
@@ -56,14 +55,18 @@ impl GpuGreedy {
             || !logits.is_contiguous()
             || !matches!(logits.dtype(), DType::BF16 | DType::F32)
         {
-            return Ok(None);
+            return Err(InferenceError::Backend(
+                "CUDA greedy selection requires contiguous [1, 1, vocab] BF16 or F32 logits".to_owned(),
+            ));
         }
-        let Ok(vocabulary) = u32::try_from(logits.elem_count()) else {
-            return Ok(None);
-        };
-        if vocabulary == 0 {
-            return Ok(None);
-        }
+        let vocabulary = u32::try_from(logits.elem_count())
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or_else(|| {
+                InferenceError::Backend(
+                    "CUDA greedy vocabulary must fit a nonzero u32".to_owned(),
+                )
+            })?;
         let stream = device.cuda_stream();
         if stream.capture_status().map_err(backend_error)?
             != sys::CUstreamCaptureStatus::CU_STREAM_CAPTURE_STATUS_NONE

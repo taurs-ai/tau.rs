@@ -6,14 +6,54 @@ use std::collections::HashMap;
 
 #[path = "decode_tests.rs"]
 mod decode_tests;
+#[path = "tests/prefill_program/mod.rs"]
+mod prefill_program;
 
 #[test]
 fn workspace_estimate_includes_expanded_kv_and_prefill_scores() {
     let layer = layer(&Device::Cpu, DType::F32, 4);
-    let (kv, workspace) = layer.kv_memory_per_token(512).unwrap();
+    let (kv, workspace) = layer.kv_memory_per_token(512, false).unwrap();
     assert_eq!(kv, 2 * 2 * 8 * 4);
     assert_eq!(workspace, 6 * 8 * 8 * 4 + 8 * 512 * (16 + 16) + 512 * 8);
-    assert!(layer.kv_memory_per_token(usize::MAX).is_err());
+    assert!(layer.kv_memory_per_token(usize::MAX, false).is_err());
+}
+
+#[test]
+fn prepared_workspace_accounts_for_reused_scores_and_one_shared_mask() {
+    let layer = layer_shape(&Device::Cpu, DType::BF16, 4, 4, 256);
+    let (kv, workspace) = layer.kv_memory_per_token(2048, true).unwrap();
+    assert_eq!(kv, 2 * 4 * 256 * 2);
+    assert_eq!(workspace, 2 * (16 + 1) * 2048);
+    assert!(layer.kv_memory_per_token(usize::MAX, true).is_err());
+}
+
+#[test]
+fn grouped_bf16_prefill_matches_expanded_kv_for_24_query_heads() {
+    let device = Device::new_cuda(0).unwrap();
+    let dtype = DType::BF16;
+    let grouped = layer_shape_with_policy(&device, dtype, 6, 4, 256, true);
+    let expanded = layer_shape_with_policy(&device, dtype, 6, 4, 256, false);
+    let query = patterned(&[1, 24, 17, 256], 7, dtype, &device);
+    let key = patterned(&[1, 4, 273, 256], 11, dtype, &device);
+    let value = patterned(&[1, 4, 273, 256], 23, dtype, &device);
+    let mask = mask(17, 256, dtype, &device);
+    let actual = grouped
+        .attention_context_heads(&query, &key, &value, Some(&mask))
+        .unwrap();
+    let expected = expanded
+        .attention_context_heads(&query, &key, &value, Some(&mask))
+        .unwrap();
+    exact(&actual, &expected);
+    assert!(
+        grouped
+            .attention_context_heads(
+                &query.narrow(1, 0, 16).unwrap(),
+                &key,
+                &value,
+                Some(&mask)
+            )
+            .is_err()
+    );
 }
 
 fn layer(device: &Device, dtype: DType, groups: usize) -> GatedAttention {
@@ -26,6 +66,17 @@ fn layer_shape(
     groups: usize,
     heads: usize,
     dim: usize,
+) -> GatedAttention {
+    layer_shape_with_policy(device, dtype, groups, heads, dim, true)
+}
+
+fn layer_shape_with_policy(
+    device: &Device,
+    dtype: DType,
+    groups: usize,
+    heads: usize,
+    dim: usize,
+    optimize: bool,
 ) -> GatedAttention {
     let width = heads * groups * dim;
     let mut tensors = HashMap::new();
@@ -63,7 +114,9 @@ fn layer_shape(
             norm_eps: 1e-6,
         },
         Arc::new(rotary),
-        crate::ModelLoadOptions::default(),
+        crate::ModelLoadOptions::default()
+            .with_native_decode_attention(true)
+            .with_optimize_kernel(optimize),
         VarBuilder::from_tensors(tensors, dtype, device),
     )
     .unwrap()
@@ -89,7 +142,7 @@ fn mask(tokens: usize, offset: usize, dtype: DType, device: &Device) -> Tensor {
 
 fn check_attention(device: &Device, dtype: DType) {
     for groups in [1, 2, 4] {
-        let mut layer = layer(device, dtype, groups);
+        let mut layer = layer_shape_with_policy(device, dtype, groups, 2, 8, false);
         layer.reserve_kv_cache(24).unwrap();
         let ids = {
             let (k, v) = layer.kv_cache.buffers.as_ref().unwrap();
@@ -143,6 +196,74 @@ fn attention_matches_original_with_poisoned_tail_cpu() {
 #[test]
 fn attention_matches_original_with_poisoned_tail_cuda_bf16() {
     check_attention(&Device::new_cuda(0).unwrap(), DType::BF16);
+}
+
+/// Tail attention preserves probabilities and context with either retained K layout.
+#[test]
+fn grouped_bf16_tails_match_expanded_context_and_probabilities() {
+    use crate::test_support::tensor_capture as capture;
+
+    let device = Device::new_cuda(0).unwrap();
+    let dtype = DType::BF16;
+    let mut layer = layer_shape(&device, dtype, 4, 4, 256);
+    layer.optimize_kernel = true;
+    for (rows, prefix, transposed) in [
+        (2, 0, false),
+        (12, 1024, false),
+        (12, 4096, true),
+        (17, 256, true),
+        (128, 0, true),
+        (255, 256, false),
+    ] {
+        let live = rows + prefix;
+        let capacity = live + 13;
+        let query = patterned(&[1, 16, rows, 256], 29, dtype, &device);
+        let key = patterned(&[1, 4, live, 256], 43, dtype, &device);
+        let value = patterned(&[1, 4, live, 256], 61, dtype, &device);
+        let poison = |shape| {
+            Tensor::full(f32::NAN, shape, &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+        };
+        let cache_v = poison((1, 4, capacity, 256));
+        cache_v.slice_set(&value, 2, 0).unwrap();
+        let cache_k = if transposed {
+            let storage = poison((1, 4, 256, capacity));
+            storage
+                .slice_set(&key.transpose(2, 3).unwrap().contiguous().unwrap(), 3, 0)
+                .unwrap();
+            storage.transpose(2, 3).unwrap()
+        } else {
+            let storage = poison((1, 4, capacity, 256));
+            storage.slice_set(&key, 2, 0).unwrap();
+            storage
+        };
+        let live_k = cache_k.narrow(2, 0, live).unwrap();
+        let live_v = cache_v.narrow(2, 0, live).unwrap();
+        let mask = mask(rows, prefix, dtype, &device);
+        let mut observations = Vec::new();
+        // The synthetic layer does not use the production hidden size. Exercise
+        // the dispatch selected by the qualified layout policy explicitly.
+        for grouped in [false, true] {
+            layer.direct_bf16_prefill = grouped;
+            capture::begin_selected(vec!["attention-probabilities".to_owned()]);
+            let context = layer
+                .attention_context_heads(&query, &live_k, &live_v, Some(&mask))
+                .unwrap();
+            let mut saved = capture::finish();
+            let Some(capture::Value::Tensor(probabilities)) =
+                saved.remove("attention-probabilities")
+            else {
+                panic!("missing tail probabilities");
+            };
+            observations.push((probabilities, context));
+        }
+        exact(&observations[0].0, &observations[1].0);
+        exact(&observations[0].1, &observations[1].1);
+        exact(&key, &live_k);
+        exact(&value, &live_v);
+    }
 }
 
 /// Frozen preallocation-independent reference: original attention with growing cats.

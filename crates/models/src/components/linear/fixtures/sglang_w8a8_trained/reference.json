@@ -1,0 +1,107 @@
+{
+  "schema_version": 1,
+  "scope": "trained_native_w8a8_operator_reference",
+  "generator_sha256": "07be585070d8f59e1686d3b629bcba1f7e17d57d3bec903508514c8646c87235",
+  "cases": [
+    {
+      "file": "case-0.safetensors",
+      "sha256": "2d332ddb1076ef1bb6b1cd9f5809870490eabeb9c5f100a4005d5b7b3fc51f5c",
+      "weight_name": "model.language_model.layers.0.mlp.gate_proj.weight",
+      "shape_mnk": [
+        1,
+        256,
+        2560
+      ],
+      "checkpoint_config_sha256": "74d332d07f582b0d22d35fbe30abeaed69356269a542a2526c8d97b99a14ccb3",
+      "freeze_sha256": "82baa663be8b49729b9bfb2f2e099e6ac403af251a175fbaffcef63d55d76018",
+      "activation": "model-layers-0-mlp-gate_up_proj-input",
+      "activation_sha256": "beb31e3c81a04518830be1e17273c578874ab105a2ca0f4c5ae7ad40e4ad7af6"
+    },
+    {
+      "file": "case-1.safetensors",
+      "sha256": "50a8e4d7fb8696c2b80371305c4b2273f95775136b217a186fe8d71f6fc524d6",
+      "weight_name": "model.language_model.layers.0.mlp.down_proj.weight",
+      "shape_mnk": [
+        1,
+        256,
+        9216
+      ],
+      "checkpoint_config_sha256": "74d332d07f582b0d22d35fbe30abeaed69356269a542a2526c8d97b99a14ccb3",
+      "freeze_sha256": "82baa663be8b49729b9bfb2f2e099e6ac403af251a175fbaffcef63d55d76018",
+      "activation": "model-layers-0-mlp-down_proj-input",
+      "activation_sha256": "61c30eca9c40bea831268f119f1a6a33654f8d41999f3e5c2b211ae173d88c62"
+    },
+    {
+      "file": "case-2.safetensors",
+      "sha256": "8d284d1db3cffce376f244ee5162c8214628506c6042b1f29e8466fa109fe110",
+      "weight_name": "model.language_model.layers.0.linear_attn.in_proj_qkv.weight",
+      "shape_mnk": [
+        1,
+        256,
+        2560
+      ],
+      "checkpoint_config_sha256": "74d332d07f582b0d22d35fbe30abeaed69356269a542a2526c8d97b99a14ccb3",
+      "freeze_sha256": "82baa663be8b49729b9bfb2f2e099e6ac403af251a175fbaffcef63d55d76018",
+      "activation": "model-layers-0-linear_attn-in_proj_qkvz-input",
+      "activation_sha256": "d41b6eae43dcdfc9d1f2089c55dfe5fedd4c6ecb59b264d143bc80945a037ba4"
+    },
+    {
+      "file": "case-3.safetensors",
+      "sha256": "e45caf0689033f879b6f57b452ef3c3235f9d00e35781798f819ec88501285fa",
+      "weight_name": "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight",
+      "shape_mnk": [
+        1,
+        256,
+        2048
+      ],
+      "checkpoint_config_sha256": "7927e9660326a8df9360887fe14fd64708f999bb2ad71c9d388e92d6e1c13271",
+      "freeze_sha256": "f15c4903de97063a018632107a0442ccb411bde91123a9e2c9fbab68fab7d79e",
+      "activation": "model-layers-0-mlp-shared_expert-gate_up_proj-input",
+      "activation_sha256": "f7ae36f766d69dbdd23bbf324ba52dfc523c18a2e2bcd398d5e04c9391a23fdb"
+    },
+    {
+      "file": "case-4.safetensors",
+      "sha256": "6a3b8139e96ca2ead40b848973ca7f4d0b8fb912983b5c1ea79f68d72c2551c9",
+      "weight_name": "model.language_model.layers.0.mlp.experts.gate_up_proj",
+      "shape_mnk": [
+        1,
+        512,
+        2048
+      ],
+      "checkpoint_config_sha256": "7927e9660326a8df9360887fe14fd64708f999bb2ad71c9d388e92d6e1c13271",
+      "freeze_sha256": "f15c4903de97063a018632107a0442ccb411bde91123a9e2c9fbab68fab7d79e",
+      "activation": "model-layers-0-mlp-experts-input",
+      "activation_sha256": "f7ae36f766d69dbdd23bbf324ba52dfc523c18a2e2bcd398d5e04c9391a23fdb"
+    },
+    {
+      "file": "case-5.safetensors",
+      "sha256": "b611d89418d96588178edf06fc278f1b9418c1a19bcd6216af3640a1dddf6250",
+      "weight_name": "model.language_model.layers.0.mlp.experts.down_proj",
+      "shape_mnk": [
+        1,
+        256,
+        512
+      ],
+      "checkpoint_config_sha256": "7927e9660326a8df9360887fe14fd64708f999bb2ad71c9d388e92d6e1c13271",
+      "freeze_sha256": "f15c4903de97063a018632107a0442ccb411bde91123a9e2c9fbab68fab7d79e",
+      "activation": null,
+      "activation_sha256": null
+    }
+  ],
+  "storage_reference": {
+    "sglang_version": "0.5.22",
+    "torch_version": "2.14.1+cu130",
+    "sglang_source": "sglang/srt/layers/quantization/fp8_utils.py",
+    "sglang_source_sha256": "31ee485f151f504d70a7c7e7e99d067d8fc412c9c3434ce0336545927b0585e6",
+    "functions": {
+      "block_quant_dequant": "4f6803e4537a643ac3a1d0067a6173cedd146c61b204635feebda00a2e7cd53b",
+      "per_block_cast_to_fp8": "8e4f3a068e11e2a2984e96ce5afa3d9421c3b1f8b3f5fe8d7fc7a0c64e84420c",
+      "ceil_to_ue8m0": "7f6c4cb880c2626c7dc12c5e46a3f6c3b0f9ef42e46a7ca8377167a2d6ea81c1",
+      "ceil_align": "b2c7596a18a4eaa7a0be6b29de7a4912ed619cb5785237e90e0f1196c579fc8b",
+      "ceil_div": "bb69d4df597969a0511c36bd9d3f52fa560edd43d8ca5c2fc7062c106efc6e06"
+    },
+    "dequantizer_sha256": "d2bf8c665303750cf7b5851fd78b4b4384b6d73bb0e9e9d1c77dbf3ff27818b7"
+  },
+  "sglang_version": "0.5.22",
+  "gpu": "NVIDIA GeForce RTX 5060 Ti"
+}

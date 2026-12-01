@@ -10,16 +10,39 @@ use crate::model::{AttentionBlockSize, CudaGraphMode, ModelLoadOptions};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineOptions {
     optimize_kernel: bool,
+    fused_bf16_prefill_attention: bool,
+    paged_dense_prefill_attention: bool,
+    native_decode_attention: bool,
+    shared_prefill_tile: bool,
     cuda_graph: CudaGraphMode,
-    prefill_chunk_size: usize,
-    attention_block_size: AttentionBlockSize,
+    prefill_chunk_size: Option<usize>,
+    native_gdn_prefill: bool,
+    native_moe_prefill: bool,
+    native_moe_decode: bool,
+    attention_block_size: Option<AttentionBlockSize>,
+    fp8_decode_attention: crate::Fp8DecodeAttentionConfig,
+    fp8_prefill_kernel: Option<crate::Fp8PrefillKernel>,
+    fp8_decode_kernel: Option<crate::Fp8DecodeKernel>,
+    gdn_prefill_warps: Option<crate::GdnPrefillWarps>,
+    fp8_moe_config: Option<crate::Fp8MoeConfig>,
     moe_prefill_config: Option<crate::MoePrefillConfig>,
     moe_decode_options: Option<crate::MoeDecodeOptions>,
     tracing: bool,
     metrics: bool,
     vram_metrics: bool,
     auto_kv_cache_budget: bool,
+    pub(super) token_limits: Option<TokenLimits>,
+    pub(super) attention_capacity: Option<tau_models::PreparedAttentionCapacity>,
     pub(super) kv_cache_budget: Option<KvCacheBudget>,
+}
+
+/// Holds the server's startup token limits. Omission lets the factory apply
+/// the serving default and honor smaller checkpoint contexts. The factory
+/// validates these values before enabling request admission or CUDA capture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct TokenLimits {
+    pub(super) context_length: Option<usize>,
+    pub(super) max_total_tokens: Option<usize>,
 }
 
 impl Default for EngineOptions {
@@ -27,21 +50,119 @@ impl Default for EngineOptions {
     fn default() -> Self {
         Self {
             optimize_kernel: ModelLoadOptions::default().optimize_kernel(),
+            fused_bf16_prefill_attention: ModelLoadOptions::default()
+                .fused_bf16_prefill_attention(),
+            paged_dense_prefill_attention: ModelLoadOptions::default()
+                .paged_dense_prefill_attention(),
+            native_decode_attention: ModelLoadOptions::default()
+                .native_decode_attention(),
+            shared_prefill_tile: ModelLoadOptions::default().shared_prefill_tile(),
             cuda_graph: CudaGraphMode::None,
-            prefill_chunk_size: Self::DEFAULT_PREFILL_CHUNK_SIZE,
-            attention_block_size: AttentionBlockSize::default(),
+            prefill_chunk_size: None,
+            native_gdn_prefill: false,
+            native_moe_prefill: false,
+            native_moe_decode: false,
+            attention_block_size: None,
+            fp8_decode_attention: crate::Fp8DecodeAttentionConfig::default(),
+            fp8_prefill_kernel: None,
+            fp8_decode_kernel: None,
+            gdn_prefill_warps: None,
+            fp8_moe_config: None,
             moe_prefill_config: None,
             moe_decode_options: None,
             tracing: false,
             metrics: false,
             vram_metrics: false,
             auto_kv_cache_budget: false,
+            token_limits: None,
+            attention_capacity: None,
             kv_cache_budget: None,
         }
     }
 }
 
 impl EngineOptions {
+    /// Carries immutable recurrence tuning into model construction, before graph
+    /// preparation. Requests cannot change a live model's state layout or policy.
+    pub fn with_gdn_prefill_warps(mut self, warps: crate::GdnPrefillWarps) -> Self {
+        self.gdn_prefill_warps = Some(warps);
+        self
+    }
+
+    /// Shares model-loading defaults while retaining explicit/omitted distinction.
+    pub fn gdn_prefill_warps(self) -> crate::GdnPrefillWarps {
+        ModelLoadOptions::from(self).gdn_prefill_warps()
+    }
+
+    pub fn gdn_prefill_warps_override(self) -> Option<crate::GdnPrefillWarps> {
+        self.gdn_prefill_warps
+    }
+
+    /// Carries hidden QK/PV requests to cold model construction. Request handlers
+    /// retain the resulting geometry; options never change during graph replay.
+    pub fn with_fp8_decode_attention(
+        mut self,
+        config: crate::Fp8DecodeAttentionConfig,
+    ) -> Self {
+        self.fp8_decode_attention = config;
+        self
+    }
+
+    /// Preserves independent automatic axes through loader conversion.
+    pub fn fp8_decode_attention(self) -> crate::Fp8DecodeAttentionConfig {
+        self.fp8_decode_attention
+    }
+
+    /// Retain independent hidden FP8 expert choices until model construction;
+    /// no request can mutate workspaces or tuned BF16 execution policy.
+    pub fn with_fp8_moe_config(mut self, config: crate::Fp8MoeConfig) -> Self {
+        self.fp8_moe_config = Some(config);
+        self
+    }
+
+    /// Share the loader's default policy instead of duplicating dtype behavior.
+    pub fn fp8_moe_config(self) -> crate::Fp8MoeConfig {
+        ModelLoadOptions::from(self).fp8_moe_config()
+    }
+
+    /// Keep ordinary models free of an implicit FP8-only tuning request.
+    pub fn fp8_moe_config_override(self) -> Option<crate::Fp8MoeConfig> {
+        self.fp8_moe_config
+    }
+
+    /// Retain a hidden decode tuning override until model construction resolves
+    /// the selected GPU/geometry. Requests cannot change this immutable policy.
+    pub fn with_fp8_decode_kernel(mut self, kernel: crate::Fp8DecodeKernel) -> Self {
+        self.fp8_decode_kernel = Some(kernel);
+        self
+    }
+
+    /// Share the loader's default policy without duplicating resolution rules.
+    pub fn fp8_decode_kernel(self) -> crate::Fp8DecodeKernel {
+        ModelLoadOptions::from(self).fp8_decode_kernel()
+    }
+
+    /// Preserve implicit selection independently from an explicit baseline.
+    pub fn fp8_decode_kernel_override(self) -> Option<crate::Fp8DecodeKernel> {
+        self.fp8_decode_kernel
+    }
+    /// Carries an explicit FP8 prefill implementation from startup to model
+    /// construction. It never changes per HTTP request; short rows keep baseline.
+    pub fn with_fp8_prefill_kernel(mut self, kernel: crate::Fp8PrefillKernel) -> Self {
+        self.fp8_prefill_kernel = Some(kernel);
+        self
+    }
+
+    /// Uses the loader's single resolution policy for the effective FP8 setting.
+    /// The result describes construction policy, not a per-projection receipt.
+    pub fn fp8_prefill_kernel(self) -> crate::Fp8PrefillKernel {
+        ModelLoadOptions::from(self).fp8_prefill_kernel()
+    }
+
+    /// Retains omission versus an explicit control during loader conversion.
+    pub fn fp8_prefill_kernel_override(self) -> Option<crate::Fp8PrefillKernel> {
+        self.fp8_prefill_kernel
+    }
     /// Retains exact-profile construction callers. Auto budgets use the options
     /// builder below; both feed one construction-time source of configuration.
     pub fn with_moe_decode_config(
@@ -94,26 +215,83 @@ impl EngineOptions {
         self.auto_kv_cache_budget
     }
 
-    /// Fixed prefill chunk size; the final shorter chunk always executes eagerly.
+    /// Default prompt context and shared KV token budget for server callers.
+    pub const DEFAULT_SERVING_TOKEN_LIMIT: usize = 16_384;
+
+    /// Configures the per-request context and shared KV pool before serving.
+    /// A missing setting uses the serving default. Callers that omit this
+    /// method retain the standalone engine's existing context policy.
+    pub fn with_token_limits(
+        mut self,
+        context_length: Option<usize>,
+        max_total_tokens: Option<usize>,
+    ) -> Self {
+        self.token_limits = Some(TokenLimits {
+            context_length,
+            max_total_tokens,
+        });
+        self
+    }
+
+    /// Fixed prefill chunk size. The requested graph policy must cover every span.
     pub const DEFAULT_PREFILL_CHUNK_SIZE: usize = 256;
 
     /// Selects a positive prefill chunk size. The loader rejects zero.
     pub fn with_prefill_chunk_size(mut self, prefill_chunk_size: usize) -> Self {
-        self.prefill_chunk_size = prefill_chunk_size;
+        self.prefill_chunk_size = Some(prefill_chunk_size);
         self
     }
 
     pub fn prefill_chunk_size(self) -> usize {
         self.prefill_chunk_size
+            .unwrap_or(Self::DEFAULT_PREFILL_CHUNK_SIZE)
+    }
+
+    /// Preserves omission until the model family and dtype resolve the default.
+    pub(super) fn requested_prefill_chunk_size(self) -> Option<usize> {
+        self.prefill_chunk_size
+    }
+
+    /// Selects the explicit native GDN control for BF16 CUDA models.
+    pub fn with_native_gdn_prefill(mut self, enabled: bool) -> Self {
+        self.native_gdn_prefill = enabled;
+        self
+    }
+
+    pub fn native_gdn_prefill(self) -> bool {
+        self.native_gdn_prefill
+    }
+
+    /// Requests the native BF16 expert prefill control at model load.
+    pub fn with_native_moe_prefill(mut self, enabled: bool) -> Self {
+        self.native_moe_prefill = enabled;
+        self
+    }
+
+    pub(super) fn native_moe_prefill(self) -> bool {
+        self.native_moe_prefill
+    }
+
+    /// Selects the native BF16 routed decode control for testing at model load.
+    pub fn with_native_moe_decode(mut self, enabled: bool) -> Self {
+        self.native_moe_decode = enabled;
+        self
     }
 
     /// Context tokens per prepared decode attention tile, fixed at construction.
     pub fn with_attention_block_size(mut self, size: AttentionBlockSize) -> Self {
-        self.attention_block_size = size;
+        self.attention_block_size = Some(size);
         self
     }
 
+    /// Returns context tokens per tile, defaulting to the measured 64 tokens.
     pub fn attention_block_size(self) -> AttentionBlockSize {
+        self.attention_block_size.unwrap_or_default()
+    }
+
+    /// Preserves omission through option conversion. FP8 uses an explicit value
+    /// as its QK tile, including 64; omission keeps automatic hardware selection.
+    pub fn attention_block_size_override(self) -> Option<AttentionBlockSize> {
         self.attention_block_size
     }
 
@@ -131,6 +309,52 @@ impl EngineOptions {
     /// Returns the model's construction-time kernel policy.
     pub fn optimize_kernel(self) -> bool {
         self.optimize_kernel
+    }
+
+    /// Chooses fused or grouped attention for eligible BF16 prefill before
+    /// the factory loads the model or prepares CUDA graphs.
+    pub fn with_fused_bf16_prefill_attention(mut self, enabled: bool) -> Self {
+        self.fused_bf16_prefill_attention = enabled;
+        self
+    }
+
+    /// Returns the engine's construction-time fused prefill attention preference.
+    pub fn fused_bf16_prefill_attention(self) -> bool {
+        self.fused_bf16_prefill_attention
+    }
+
+    /// Selects paged dense BF16 prefill or the previous linear-cache policy.
+    pub fn with_paged_dense_prefill_attention(mut self, enabled: bool) -> Self {
+        self.paged_dense_prefill_attention = enabled;
+        self
+    }
+
+    /// Returns the dense prefill cache-layout preference passed to the loader.
+    pub fn paged_dense_prefill_attention(self) -> bool {
+        self.paged_dense_prefill_attention
+    }
+
+    /// Selects the native reference when constructing the hybrid CUDA decoder.
+    pub fn with_native_decode_attention(mut self, enabled: bool) -> Self {
+        self.native_decode_attention = enabled;
+        self
+    }
+
+    /// Reports the explicit native decode request that is forwarded to model loading.
+    pub fn native_decode_attention(self) -> bool {
+        self.native_decode_attention
+    }
+
+    /// Sets the shared K/V staging preference before fused dense BF16 prefill
+    /// launches and their graph workspaces are prepared.
+    pub fn with_shared_prefill_tile(mut self, enabled: bool) -> Self {
+        self.shared_prefill_tile = enabled;
+        self
+    }
+
+    /// Returns the shared staging preference passed to the model loader.
+    pub fn shared_prefill_tile(self) -> bool {
+        self.shared_prefill_tile
     }
 
     /// Selects graph scope; supported regions may remain eager when appropriate.
@@ -179,19 +403,34 @@ impl EngineOptions {
 }
 
 impl From<ModelLoadOptions> for EngineOptions {
-    /// Preserves construction-only callers with graphs and instrumentation disabled.
+    /// Retains model construction choices, including graph mode, and defaults
+    /// engine-only instrumentation and limits.
     fn from(options: ModelLoadOptions) -> Self {
         Self {
             optimize_kernel: options.optimize_kernel(),
-            cuda_graph: CudaGraphMode::None,
-            prefill_chunk_size: Self::DEFAULT_PREFILL_CHUNK_SIZE,
-            attention_block_size: options.attention_block_size(),
+            fused_bf16_prefill_attention: options.fused_bf16_prefill_attention(),
+            paged_dense_prefill_attention: options.paged_dense_prefill_attention(),
+            native_decode_attention: options.native_decode_attention(),
+            shared_prefill_tile: options.shared_prefill_tile(),
+            cuda_graph: options.moe_prefill_graph(),
+            prefill_chunk_size: options.prefill_chunk_size(),
+            native_gdn_prefill: options.native_gdn_prefill(),
+            native_moe_prefill: options.native_moe_prefill(),
+            native_moe_decode: options.native_moe_decode(),
+            attention_block_size: options.attention_block_size_override(),
+            fp8_decode_attention: options.fp8_decode_attention(),
+            fp8_prefill_kernel: options.fp8_prefill_kernel_override(),
+            fp8_decode_kernel: options.fp8_decode_kernel_override(),
+            gdn_prefill_warps: options.gdn_prefill_warps_override(),
+            fp8_moe_config: options.fp8_moe_config_override(),
             moe_prefill_config: options.moe_prefill_config(),
             moe_decode_options: options.moe_decode_options(),
             tracing: false,
             metrics: false,
             vram_metrics: false,
             auto_kv_cache_budget: false,
+            token_limits: None,
+            attention_capacity: None,
             kv_cache_budget: None,
         }
     }
@@ -200,10 +439,37 @@ impl From<ModelLoadOptions> for EngineOptions {
 impl From<EngineOptions> for ModelLoadOptions {
     /// Projects only construction settings into the model loader.
     fn from(options: EngineOptions) -> Self {
-        Self::new()
+        let mut load = Self::new()
             .with_optimize_kernel(options.optimize_kernel())
-            .with_attention_block_size(options.attention_block_size())
+            .with_fused_bf16_prefill_attention(options.fused_bf16_prefill_attention())
+            .with_paged_dense_prefill_attention(options.paged_dense_prefill_attention())
+            .with_native_decode_attention(options.native_decode_attention())
+            .with_shared_prefill_tile(options.shared_prefill_tile())
+            .with_native_gdn_prefill(options.native_gdn_prefill())
+            .with_native_moe_prefill(options.native_moe_prefill)
+            .with_native_moe_decode(options.native_moe_decode)
+            .with_moe_prefill_graph(options.cuda_graph())
+            .with_fp8_decode_attention(options.fp8_decode_attention())
             .with_moe_prefill_config(options.moe_prefill_config())
-            .with_moe_decode_options(options.moe_decode_options())
+            .with_moe_decode_options(options.moe_decode_options());
+        if let Some(size) = options.requested_prefill_chunk_size() {
+            load = load.with_prefill_chunk_size(size);
+        }
+        if let Some(size) = options.attention_block_size_override() {
+            load = load.with_attention_block_size(size);
+        }
+        if let Some(kernel) = options.fp8_decode_kernel_override() {
+            load = load.with_fp8_decode_kernel(kernel);
+        }
+        if let Some(warps) = options.gdn_prefill_warps_override() {
+            load = load.with_gdn_prefill_warps(warps);
+        }
+        if let Some(config) = options.fp8_moe_config_override() {
+            load = load.with_fp8_moe_config(config);
+        }
+        match options.fp8_prefill_kernel_override() {
+            Some(kernel) => load.with_fp8_prefill_kernel(kernel),
+            None => load,
+        }
     }
 }

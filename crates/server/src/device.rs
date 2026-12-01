@@ -1,17 +1,16 @@
 //! Command-line device selection for model inference.
 //!
 //! The server keeps the public choices (`auto`, `gpu`, and `cpu`) separate from
-//! Candle's concrete `Device`. This lets `auto` fall back gracefully while `gpu`
-//! remains a strict request for accelerator execution.
+//! Candle's concrete `Device`. Both CUDA selections report initialization failures.
 
 use tau_engine::Device;
 
 /// Device behavior requested through the `--device` command-line option.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DevicePreference {
-    /// Prefer GPU 0, but use the CPU when no supported GPU is available.
+    /// Resolve the default accelerator and report initialization failures.
     Auto,
-    /// Require GPU 0 and fail startup rather than falling back to the CPU.
+    /// Require CUDA GPU 0.
     Gpu,
     /// Always load and run the model on the CPU.
     Cpu,
@@ -19,12 +18,10 @@ pub(crate) enum DevicePreference {
 
 /// Concrete Candle device selected for model loading and inference.
 ///
-/// The label is used in startup diagnostics. A fallback reason is retained only
-/// when `auto` tried CUDA and selected the CPU instead.
+/// The label identifies the bound backend in startup diagnostics.
 pub(crate) struct ResolvedDevice {
     device: Device,
     label: &'static str,
-    fallback_reason: Option<String>,
 }
 
 impl DevicePreference {
@@ -43,24 +40,15 @@ impl DevicePreference {
 
     /// Resolves a preference into the Candle device used by the model engine.
     ///
-    /// CPU resolution cannot fail. Auto mode records a CUDA error and falls back to
-    /// CPU, while GPU mode turns that same error into a startup failure.
+    /// CPU is selected explicitly. Automatic CUDA resolution requires a usable GPU.
     pub(crate) fn resolve(self) -> Result<ResolvedDevice, String> {
         match self {
             Self::Cpu => Ok(ResolvedDevice::cpu()),
-            Self::Auto => match try_cuda_device() {
-                Ok(device) => Ok(ResolvedDevice::cuda(device)),
-                Err(error) => Ok(ResolvedDevice {
-                    fallback_reason: Some(error),
-                    ..ResolvedDevice::cpu()
-                }),
-            },
-            Self::Gpu => try_cuda_device()
+            Self::Auto | Self::Gpu => try_cuda_device()
                 .map(ResolvedDevice::cuda)
                 .map_err(|error| {
                     format!(
-                        "--device gpu requested, but no usable CUDA GPU was detected: \
-                         {error}"
+                        "no usable CUDA GPU was detected: {error}; select --device cpu for CPU inference"
                     )
                 }),
         }
@@ -68,12 +56,11 @@ impl DevicePreference {
 }
 
 impl ResolvedDevice {
-    /// Creates a resolved CPU selection without an accelerator fallback.
+    /// Creates a resolved CPU selection.
     fn cpu() -> Self {
         Self {
             device: Device::Cpu,
             label: "cpu",
-            fallback_reason: None,
         }
     }
 
@@ -82,22 +69,12 @@ impl ResolvedDevice {
         Self {
             device,
             label: "cuda:0",
-            fallback_reason: None,
         }
     }
 
     /// Reports the selected inference device during model startup.
-    ///
-    /// Auto fallback includes the original CUDA error so operators can distinguish a
-    /// deliberate CPU choice from a missing or unusable accelerator.
     pub(crate) fn log_selection(&self) {
-        if let Some(reason) = &self.fallback_reason {
-            eprintln!(
-                "tau-server device auto selected cpu; CUDA unavailable: {reason}"
-            );
-        } else {
-            eprintln!("tau-server inference device: {}", self.label);
-        }
+        eprintln!("tau-server inference device: {}", self.label);
     }
 
     /// Returns whether inference resolved to Candle's CPU backend.
@@ -166,6 +143,5 @@ mod tests {
         let resolved = DevicePreference::Cpu.resolve().unwrap();
         assert_eq!(resolved.label, "cpu");
         assert!(resolved.device.is_cpu());
-        assert!(resolved.fallback_reason.is_none());
     }
 }

@@ -213,7 +213,6 @@ pub(super) fn native_state(layer: &GatedDeltaNet) -> (Tensor, Tensor) {
         .optimized_decode
         .as_ref()
         .unwrap()
-        .runner
         .export_state()
         .unwrap()
 }
@@ -223,7 +222,6 @@ pub(super) fn native_state_addresses(layer: &GatedDeltaNet) -> (u64, u64) {
         .optimized_decode
         .as_ref()
         .unwrap()
-        .runner
         .state_addresses()
         .unwrap()
 }

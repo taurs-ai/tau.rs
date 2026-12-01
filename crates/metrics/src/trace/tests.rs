@@ -8,6 +8,7 @@ fn metrics(enabled: bool) -> InferenceMetrics {
         MetricsOptions::new().with_tracing(enabled),
         &candle::Device::Cpu,
     )
+    .unwrap()
 }
 
 #[test]
@@ -16,7 +17,8 @@ fn trace_preserves_requested_and_effective_output_limits() {
         crate::test_support::request("fixture", "f32", 100, &[3]),
         MetricsOptions::new().with_tracing(true),
         &candle::Device::Cpu,
-    );
+    )
+    .unwrap();
     metrics.configure_output_limit(3);
     let trace = metrics.finish(None).unwrap();
     assert_eq!(trace.max_new_tokens, 100);
@@ -63,7 +65,8 @@ fn tracing_preserves_reference_and_optimized_policy_labels() {
             },
             MetricsOptions::new().with_tracing(true),
             &candle::Device::Cpu,
-        );
+        )
+        .unwrap();
         assert_eq!(
             metrics.finish(None).unwrap().optimize_kernel,
             optimize_kernel

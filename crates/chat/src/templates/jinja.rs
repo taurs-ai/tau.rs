@@ -1,8 +1,9 @@
 //! Jinja compilation, message-content classification and JSON formatting.
 
 use minijinja::machinery::{
+    Token,
     ast::{Expr, Stmt},
-    parse,
+    parse, tokenize,
 };
 use minijinja::syntax::SyntaxConfig;
 use minijinja::{Environment, Error, ErrorKind, Value};
@@ -17,6 +18,52 @@ fn syntax() -> SyntaxConfig {
         .lstrip_blocks(true)
         .build()
         .expect("default Jinja syntax")
+}
+
+/// Converts Hugging Face's assistant-token annotations into scoped text blocks
+/// before classification and compilation. Tau consumes the rendered text.
+pub(super) fn normalize_generation_blocks(source: &str) -> Result<String, Error> {
+    if !source.contains("generation") {
+        return Ok(source.to_owned());
+    }
+    let mut tokens = tokenize(source, false, syntax()).peekable();
+    let mut normalized = String::with_capacity(source.len());
+    let mut copied = 0;
+    let mut depth = 0;
+    let mut block_start = false;
+    while let Some(token) = tokens.next() {
+        let (token, span) = token?;
+        if block_start
+            && let Token::Ident(name @ ("generation" | "endgeneration")) = token
+            && matches!(tokens.peek(), Some(Ok((Token::BlockEnd, _))))
+        {
+            let replacement = if name == "generation" {
+                depth += 1;
+                "with"
+            } else {
+                if depth == 0 {
+                    return Err(Error::new(
+                        ErrorKind::SyntaxError,
+                        "unmatched endgeneration",
+                    ));
+                }
+                depth -= 1;
+                "endwith"
+            };
+            normalized.push_str(&source[copied..span.start_offset as usize]);
+            normalized.push_str(replacement);
+            copied = span.end_offset as usize;
+        }
+        block_start = matches!(token, Token::BlockStart);
+    }
+    if depth != 0 {
+        return Err(Error::new(
+            ErrorKind::SyntaxError,
+            "unclosed generation block",
+        ));
+    }
+    normalized.push_str(&source[copied..]);
+    Ok(normalized)
 }
 
 /// Compiles owned source with Python methods, JSON formatting and template errors.

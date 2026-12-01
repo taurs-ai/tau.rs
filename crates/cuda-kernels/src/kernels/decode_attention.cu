@@ -121,7 +121,7 @@ template<bool Fp32Rope>
 __global__ void attention_prepare(const B* query_gate, const B* key, const B* value,
     const B* query_weight, const B* key_weight, const void* cos_arg, const void* sin_arg,
     B* query_output, B* cached_key, B* cached_value, const unsigned* meta,
-    int heads, int dim, int capacity, int rotary_dim, int transposed,
+    int heads, int dim, int capacity, int rotary_dim, int layout,
     float query_epsilon, float key_epsilon) {
     __shared__ B normalized[256];
     __shared__ float partial[8];
@@ -172,10 +172,17 @@ __global__ void attention_prepare(const B* query_gate, const B* key, const B* va
         }
         if (!is_key) query_output[head * dim + d] = result;
         else {
-            size_t index = transposed ? ((size_t)head * dim + d) * capacity + meta[1]
-                : ((size_t)head * capacity + meta[1]) * dim + d;
-            cached_key[index] = result;
-            cached_value[((size_t)head * capacity + meta[1]) * dim + d] = value[head * dim + d];
+            constexpr int page = 64;
+            const size_t position = meta[1];
+            const int kv_heads = gridDim.x - heads;
+            size_t index = layout == 2
+                ? ((position / page * kv_heads + head) * page + position % page) * dim + d
+                : ((size_t)head * capacity + position) * dim + d;
+            size_t key_index = layout == 1
+                ? ((size_t)head * dim + d) * capacity + position
+                : index;
+            cached_key[key_index] = result;
+            cached_value[index] = value[head * dim + d];
         }
     }
 }
@@ -254,7 +261,9 @@ __global__ void attention(const B* q, const B* k, const B* v, B* out,
 // explicitly contain zero sums/outputs, so request resets cannot expose stale data.
 template<int MaxSplits, bool Bf16Products>
 __global__ void combine_attention(const float* workspace, B* out, int dim, int splits) {
-    __shared__ float weights[MaxSplits];
+    extern __shared__ float dynamic_weights[];
+    __shared__ float static_weights[MaxSplits == 0 ? 1 : MaxSplits];
+    float* weights = MaxSplits == 0 ? dynamic_weights : static_weights;
     int h = blockIdx.x;
     const float* source = workspace + (size_t)h * splits * (dim + 2);
     if (!threadIdx.x) {
@@ -271,10 +280,39 @@ __global__ void combine_attention(const float* workspace, B* out, int dim, int s
     __syncthreads();
     for (int d = threadIdx.x; d < dim; d += blockDim.x) {
         float sum = 0.f;
-        for (int s = 0; s < splits; ++s)
-            sum = __fadd_rn(sum, __fmul_rn(weights[s], source[s*(dim+2)+d+2]));
+        for (int s = 0; s < splits; ++s) {
+            // Dynamic storage has exactly the live split count. Scalar loads
+            // keep the last read within the allocation even for odd counts.
+            float weight;
+            if constexpr (MaxSplits == 0)
+                weight = static_cast<volatile const float*>(weights)[s];
+            else
+                weight = weights[s];
+            sum = __fadd_rn(sum, __fmul_rn(weight, source[s*(dim+2)+d+2]));
+        }
         out[h * dim + d] = b(sum);
     }
+}
+
+// Query the loaded kernel's launch limit on the current device. Startup and
+// cold prepared registration use it before allocating split workspace.
+extern "C" int tau_decode_attention_max_splits(int bf16_products, int* output) {
+    if (!output || (bf16_products != 0 && bf16_products != 1))
+        return (int)cudaErrorInvalidValue;
+    int device, grid_y;
+    auto status = cudaGetDevice(&device);
+    if (status != cudaSuccess) return (int)status;
+    status = cudaDeviceGetAttribute(&grid_y, cudaDevAttrMaxGridDimY, device);
+    if (status != cudaSuccess) return (int)status;
+    cudaFuncAttributes combine;
+    status = bf16_products
+        ? cudaFuncGetAttributes(&combine, combine_attention<0, true>)
+        : cudaFuncGetAttributes(&combine, combine_attention<0, false>);
+    if (status != cudaSuccess) return (int)status;
+    if (combine.maxThreadsPerBlock < 256) return (int)cudaErrorInvalidConfiguration;
+    const int dynamic_weights = combine.maxDynamicSharedSizeBytes / (int)sizeof(float);
+    *output = min(grid_y, max(256, dynamic_weights));
+    return (int)cudaSuccess;
 }
 
 extern "C" int tau_launch_decode_elementwise(int kind, const void* x,
@@ -302,13 +340,13 @@ extern "C" int tau_launch_decode_attention_prepare(const void* query_gate,
     const void* key, const void* value, const void* query_weight, const void* key_weight,
     const void* cos, const void* sin, void* query_output, void* cached_key,
     void* cached_value, const unsigned* metadata, int heads, int kv_heads, int dim,
-    int capacity, int rotary_dim, int transposed, int fp32_rope, float query_epsilon,
+    int capacity, int rotary_dim, int layout, int fp32_rope, float query_epsilon,
     float key_epsilon, void* stream) {
     if (!query_gate || !key || !value || !query_weight || !key_weight || !cos || !sin ||
         !query_output || !cached_key || !cached_value || !metadata || heads <= 0 ||
         kv_heads <= 0 || heads % kv_heads || dim <= 0 || dim > 256 ||
-        capacity <= 0 || capacity > 8192 || rotary_dim <= 0 || rotary_dim > dim ||
-        rotary_dim % 2 || (transposed != 0 && transposed != 1) ||
+        capacity <= 0 || rotary_dim <= 0 || rotary_dim > dim ||
+        rotary_dim % 2 || (layout < 0 || layout > 2) || (layout == 2 && capacity % 64) ||
         (fp32_rope != 0 && fp32_rope != 1) ||
         !(query_epsilon > 0.f) || !isfinite(query_epsilon) ||
         !(key_epsilon > 0.f) || !isfinite(key_epsilon)) return 1;
@@ -317,31 +355,32 @@ extern "C" int tau_launch_decode_attention_prepare(const void* query_gate,
         (const B*)query_gate, (const B*)key, (const B*)value,
         (const B*)query_weight, (const B*)key_weight, cos, sin,
         (B*)query_output, (B*)cached_key, (B*)cached_value, metadata,
-        heads, dim, capacity, rotary_dim, transposed, query_epsilon, key_epsilon);
+        heads, dim, capacity, rotary_dim, layout, query_epsilon, key_epsilon);
     } else {
     attention_prepare<false><<<heads + kv_heads, 256, 0, (cudaStream_t)stream>>>(
         (const B*)query_gate, (const B*)key, (const B*)value,
         (const B*)query_weight, (const B*)key_weight, cos, sin,
         (B*)query_output, (B*)cached_key, (B*)cached_value, metadata,
-        heads, dim, capacity, rotary_dim, transposed, query_epsilon, key_epsilon);
+        heads, dim, capacity, rotary_dim, layout, query_epsilon, key_epsilon);
     }
     return (int)cudaGetLastError();
 }
 
-// Geometry and scratch are fixed before capture. Keep the original combine
-// storage for smaller split counts. At capacity 8192, tile 32 needs 256 splits;
-// dispatch combine storage from the same split count used for scratch indexing.
+// Keep the static combine kernels through 256 splits. Larger graphs provision
+// one shared weight per split with the same reduction and accumulation order.
 template<int Tile, bool Bf16Products>
 int launch_attention(const void* q, const void* k,
     const void* v, void* out, const unsigned* meta, float* workspace, int heads, int kv_heads,
     int dim, int capacity, int transposed, void* stream) {
-    int splits = (capacity + Tile - 1) / Tile;
+    int splits = 1 + (capacity - 1) / Tile;
     attention<Tile,Bf16Products><<<dim3(heads, splits), 256, min(capacity, Tile) * sizeof(float), (cudaStream_t)stream>>>(
         (const B*)q, (const B*)k, (const B*)v, (B*)out, meta, heads, kv_heads,
         dim, capacity, transposed, workspace, splits);
     cudaError_t code = cudaGetLastError();
     if (code != cudaSuccess) return (int)code;
-    if (splits > 128) combine_attention<256,Bf16Products><<<heads, 256, 0, (cudaStream_t)stream>>>(
+    if (splits > 256) combine_attention<0,Bf16Products><<<heads, 256, splits * sizeof(float), (cudaStream_t)stream>>>(
+        workspace, (B*)out, dim, splits);
+    else if (splits > 128) combine_attention<256,Bf16Products><<<heads, 256, 0, (cudaStream_t)stream>>>(
         workspace, (B*)out, dim, splits);
     else if (splits > 32) combine_attention<128,Bf16Products><<<heads, 256, 0, (cudaStream_t)stream>>>(
         workspace, (B*)out, dim, splits);
@@ -354,7 +393,7 @@ extern "C" int tau_launch_decode_attention(const void* q, const void* k,
     const void* v, void* out, const unsigned* meta, float* workspace, int heads, int kv_heads,
     int dim, int capacity, int transposed, int block_size, int bf16_products, void* stream) {
     if (!q || !k || !v || !out || !meta || !workspace || heads <= 0 || kv_heads <= 0 ||
-        heads % kv_heads || dim <= 0 || dim > 256 || capacity <= 0 || capacity > 8192) return 1;
+        heads % kv_heads || dim <= 0 || dim > 256 || capacity <= 0) return 1;
     switch (block_size) {
         case 32: return bf16_products ? launch_attention<32,true>(q,k,v,out,meta,workspace,heads,kv_heads,dim,capacity,transposed,stream) : launch_attention<32,false>(q,k,v,out,meta,workspace,heads,kv_heads,dim,capacity,transposed,stream);
         case 64: return bf16_products ? launch_attention<64,true>(q,k,v,out,meta,workspace,heads,kv_heads,dim,capacity,transposed,stream) : launch_attention<64,false>(q,k,v,out,meta,workspace,heads,kv_heads,dim,capacity,transposed,stream);

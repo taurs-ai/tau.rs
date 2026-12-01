@@ -15,7 +15,7 @@ pub(super) struct Sampler {
 }
 
 enum Command {
-    Begin(u64, mpsc::Sender<()>),
+    Begin(u64, mpsc::Sender<Result<(), String>>),
     Finish(u64, mpsc::Sender<VramSnapshot>),
     Cancel(u64),
 }
@@ -74,7 +74,7 @@ impl Sampler {
         received.recv_timeout(QUERY_TIMEOUT).map_err(|e| {
             self.cancel(request_id);
             format!("VRAM start sample failed: {e}")
-        })
+        })?
     }
 
     pub(super) fn finish(&self, request_id: u64) -> Result<VramSnapshot, String> {
@@ -125,14 +125,21 @@ fn run(
                 let was_idle = active.is_empty();
                 let sample = sample();
                 observe_all(&mut active, &sample);
+                let bytes = match sample {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        let _ = reply.send(Err(error));
+                        continue;
+                    }
+                };
                 let mut snapshot = VramSnapshot::new(Some(uuid.to_owned()), interval);
-                snapshot.vram_start_bytes = sample.as_ref().ok().copied();
-                snapshot.observe(&sample);
+                snapshot.vram_start_bytes = Some(bytes);
+                snapshot.observe(&Ok(bytes));
                 active.insert(id, snapshot);
                 if was_idle {
                     next_sample = Instant::now() + interval;
                 }
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
             }
             Ok(Command::Finish(id, reply)) => {
                 let sample = sample();

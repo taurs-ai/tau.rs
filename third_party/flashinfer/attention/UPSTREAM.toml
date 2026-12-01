@@ -1,0 +1,27 @@
+project = "FlashInfer"
+repository = "https://github.com/flashinfer-ai/flashinfer"
+distribution = "flashinfer-python"
+version = "0.7.6"
+revision = "ebf047a43bf84a2d0a635d25c697b51f4addded9"
+header_manifest = "HEADERS.sha256"
+
+[trtllm]
+catalog = "f50085594b9adcf9cbde7b8ea108c8587fa99b4c/fmha/trtllm-gen"
+catalog_sha256 = "f53552f4c10c58b222162cd56f62eda24ae967aed88a955ea6b07be7416cbddc"
+metadata_sha256 = "fd21c38fd4a8992ab4e91c677fec458d10ecdecef3beb4a39247662d31648d32"
+
+[images.100]
+symbol = "fmhaSm100aKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64VarSeqQ128Kv128PersistentContext"
+sha256 = "155c53289caf83d5864af95355501a3578b89305ef4d93fa3626e1f099c399e0"
+
+[images.103]
+symbol = "fmhaSm103aKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64VarSeqQ128Kv128PersistentContext"
+sha256 = "f2506b73ca65a389a48d38189e58c46e1047e7fd3d1e585d013652d39d7b138f"
+
+[generation.split]
+symbol = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64MultiCtasKvCgaVarSeqQ8Kv256StaticGroupedSwapsAbForGen"
+sha256 = "c02d668def2aaccfe57089b32bfac8b85507c2f7274736a10cb4e505fef7033b"
+
+[generation.single]
+symbol = "fmhaSm100fKernel_QkvBfloat16OBfloat16H256PagedKvCausalP64VarSeqQ8Kv256StaticGroupedSwapsAbForGen"
+sha256 = "7aea8f442c2b69ff299138ad600d3f12c2262ed5a1213990d8ad75abc2df3716"

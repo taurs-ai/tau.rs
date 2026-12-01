@@ -24,6 +24,8 @@ fn preserves_graph_observation_labels_and_counters() {
         gdn_layer_graph_replays: 4,
         mlp_graph_captures: 5,
         mlp_graph_replays: 6,
+        attention_layer_graph_captures: 7,
+        attention_layer_graph_replays: 8,
     };
     assert_eq!(
         serde_json::to_value(GraphActivity::from(counts)).unwrap(),
@@ -47,7 +49,7 @@ fn cpu_phases_reset_and_preserve_readback_and_selection() {
             crate::generation::logits_values_profiled(&logits, &mut timer).unwrap();
         assert_eq!(
             crate::generation::next_token_from_values(&values).unwrap(),
-            2
+            1
         );
         timer.end_selection();
         let sample = timer.finish(cold).unwrap();

@@ -20,7 +20,7 @@ pub fn greedy_argmax_workspace_words(vocabulary: u32) -> usize {
 
 /// Enqueues vocabulary reduction and final selection on the supplied CUDA stream.
 /// Result words are `[token_id, valid]`; an all-NaN vocabulary writes valid=0.
-/// Equal values choose the greatest token ID, with FP32 total ordering of zeros.
+/// Equal values choose the lowest token ID, including either sign of zero.
 ///
 /// # Safety
 /// Input covers `vocabulary>0` contiguous elements of `dtype`. Scratch contains at

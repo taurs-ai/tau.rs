@@ -3,6 +3,11 @@
 use super::*;
 use half::bf16;
 
+#[path = "decode_tests/prepared.rs"]
+mod prepared;
+#[path = "decode_tests/storage.rs"]
+mod storage;
+
 fn close(actual: &Tensor, expected: &[f32], absolute: f32, relative: f32) {
     let actual = values(actual);
     assert_eq!(actual.len(), expected.len());
@@ -24,196 +29,6 @@ fn random_values(count: usize, seed: u64) -> Vec<f32> {
             ((state >> 32) % 2001) as f32 / 2000.0 - 0.5
         })
         .collect()
-}
-
-/// Native unoptimized FP32 attention remains the arithmetic golden. The
-/// prepared operator is also tested exactly against itself under graph replay.
-#[test]
-fn prepared_attention_matches_native_fp32_with_dynamic_length_and_poisoned_tail() {
-    use crate::components::{CapturedGraph, DecodeProgram, write_metadata};
-    // SAFETY: This test serializes every tensor and operation on one stream.
-    let device = unsafe { crate::components::new_capture_device(0) }.unwrap();
-    for (kv_heads, groups, dim) in [(1, 6, 64), (4, 4, 128), (4, 4, 256), (4, 6, 256)] {
-        let length = 1025;
-        let capacity = length + 17;
-        for scale in [1., 4., 16.] {
-            let (q, k, v) = inputs(&device, DType::BF16, kv_heads, groups, dim, length);
-            let q = (q.contiguous().unwrap() * scale).unwrap();
-            let k = (k.contiguous().unwrap() * scale).unwrap();
-            let v = v.contiguous().unwrap();
-            let before = (values(&q), values(&k), values(&v));
-            for block_size in [
-                crate::AttentionBlockSize::Tokens32,
-                crate::AttentionBlockSize::Tokens64,
-                crate::AttentionBlockSize::Tokens128,
-                crate::AttentionBlockSize::Tokens256,
-            ] {
-                for transposed in [false, true] {
-                    let key =
-                        Tensor::full(f32::NAN, (1, kv_heads, capacity, dim), &device)
-                            .unwrap()
-                            .to_dtype(DType::BF16)
-                            .unwrap();
-                    let value =
-                        Tensor::full(f32::NAN, (1, kv_heads, capacity, dim), &device)
-                            .unwrap()
-                            .to_dtype(DType::BF16)
-                            .unwrap();
-                    if transposed {
-                        key.reshape((1, kv_heads, dim, capacity))
-                            .unwrap()
-                            .slice_set(
-                                &k.transpose(2, 3).unwrap().contiguous().unwrap(),
-                                3,
-                                0,
-                            )
-                            .unwrap();
-                    } else {
-                        key.slice_set(&k, 2, 0).unwrap();
-                    }
-                    value.slice_set(&v, 2, 0).unwrap();
-                    let metadata = Tensor::zeros(2, DType::U32, &device).unwrap();
-                    let mut program = DecodeProgram::new(&device).unwrap();
-                    let output = program
-                        .attention(
-                            &q,
-                            &key,
-                            &value,
-                            &metadata,
-                            kv_heads * groups,
-                            kv_heads,
-                            dim,
-                            capacity,
-                            transposed,
-                            block_size,
-                            false,
-                        )
-                        .unwrap();
-                    write_metadata(&metadata, [0, length as u32 - 1]).unwrap();
-                    program.run().unwrap();
-                    device.synchronize().unwrap();
-                    // SAFETY: Program owns all retained input/output slots; no allocation
-                    // or host length is captured. Metadata updates occur outside capture.
-                    let mut graph =
-                        unsafe { CapturedGraph::capture(&device, || program.run()) }
-                            .unwrap();
-                    assert_eq!(graph.allocation_nodes().unwrap(), 0);
-                    for n in [
-                        1, 31, 32, 33, 63, 64, 65, 127, 128, 129, 255, 256, 257, 1023,
-                        1025, 1,
-                    ] {
-                        write_metadata(&metadata, [0, n - 1]).unwrap();
-                        program.run().unwrap();
-                        let eager = values(&output);
-                        graph.replay().unwrap();
-                        assert_eq!(values(&output), eager);
-                        let fp32 = |t: &Tensor| {
-                            t.to_device(&Device::Cpu)
-                                .unwrap()
-                                .to_dtype(DType::F32)
-                                .unwrap()
-                        };
-                        let reference = layer_shape(
-                            &Device::Cpu,
-                            DType::F32,
-                            groups,
-                            kv_heads,
-                            dim,
-                        )
-                        .attention_context(
-                            &fp32(&q),
-                            &fp32(&k).narrow(2, 0, n as usize).unwrap(),
-                            &fp32(&v).narrow(2, 0, n as usize).unwrap(),
-                            None,
-                        )
-                        .unwrap();
-                        close(&output, &values(&reference), 0.008, 0.0);
-                    }
-                }
-            }
-            assert_eq!(before, (values(&q), values(&k), values(&v)));
-        }
-    }
-}
-
-/// Capacity 8192 needs up to 256 splits. Poison KV tails and change value markers
-/// between replays so empty tiles must overwrite stale scratch after a short reset.
-#[test]
-fn prepared_attention_maximum_splits_preserve_grouping_and_poisoned_resets() {
-    use crate::components::{CapturedGraph, DecodeProgram, write_metadata};
-    // SAFETY: One private stream owns every buffer and all mutations in this test.
-    let device = unsafe { crate::components::new_capture_device(0) }.unwrap();
-    // Racecheck retains per-thread access histories. Bound its diagnostic run to
-    // one head and short live prefixes while preserving the 256-split combine
-    // boundary. Ordinary tests and memcheck still cover the full live capacity,
-    // production grouping and width.
-    let bounded = std::env::var_os("TAU_TEST_ATTENTION_SANITIZER_SMALL").is_some();
-    let (heads, kv_heads, dim) = if bounded { (1, 1, 64) } else { (24, 4, 256) };
-    let query = Tensor::zeros((1, heads, 1, dim), DType::BF16, &device).unwrap();
-    for (block_size, capacity) in [
-        crate::AttentionBlockSize::Tokens32,
-        crate::AttentionBlockSize::Tokens64,
-        crate::AttentionBlockSize::Tokens128,
-        crate::AttentionBlockSize::Tokens256,
-    ]
-    .into_iter()
-    .filter(|tile| !bounded || *tile == crate::AttentionBlockSize::Tokens32)
-    .flat_map(|tile| [4097, 8192].map(|capacity| (tile, capacity)))
-    {
-        let key =
-            Tensor::zeros((1, kv_heads, capacity, dim), DType::BF16, &device).unwrap();
-        let value = key.copy().unwrap();
-        let metadata = Tensor::zeros(2, DType::U32, &device).unwrap();
-        let mut program = DecodeProgram::new(&device).unwrap();
-        let output = program
-            .attention(
-                &query, &key, &value, &metadata, heads, kv_heads, dim, capacity, false,
-                block_size, false,
-            )
-            .unwrap();
-        write_metadata(&metadata, [0, 0]).unwrap();
-        program.run().unwrap();
-        device.synchronize().unwrap();
-        // SAFETY: The program retains fixed allocations on its original stream.
-        let mut graph =
-            unsafe { CapturedGraph::capture(&device, || program.run()) }.unwrap();
-        assert_eq!(graph.allocation_nodes().unwrap(), 0);
-        let lengths = if bounded {
-            [65, 33, 1, 65, 63, 33, 1]
-        } else {
-            [capacity, 65, 1, 4097, 63, capacity, 1]
-        };
-        for (request, length) in lengths.into_iter().enumerate() {
-            let poison = Tensor::full(f32::NAN, key.shape(), &device)
-                .unwrap()
-                .to_dtype(DType::BF16)
-                .unwrap();
-            key.slice_set(&poison, 2, 0).unwrap();
-            value.slice_set(&poison, 2, 0).unwrap();
-            let keys = Tensor::zeros((1, kv_heads, length, dim), DType::BF16, &device)
-                .unwrap();
-            let markers: Vec<f32> = (0..kv_heads)
-                .flat_map(|head| vec![(head + request + 1) as f32 / 32.; length * dim])
-                .collect();
-            let live = Tensor::from_vec(markers, (1, kv_heads, length, dim), &device)
-                .unwrap()
-                .to_dtype(DType::BF16)
-                .unwrap();
-            key.slice_set(&keys, 2, 0).unwrap();
-            value.slice_set(&live, 2, 0).unwrap();
-            write_metadata(&metadata, [0, length as u32 - 1]).unwrap();
-            graph.replay().unwrap();
-            let expected: Vec<f32> = (0..kv_heads)
-                .flat_map(|head| {
-                    vec![(head + request + 1) as f32 / 32.; heads / kv_heads * dim]
-                })
-                .collect();
-            close(&output, &expected, 0.008, 0.0);
-            let replay = values(&output);
-            program.run().unwrap();
-            assert_eq!(values(&output), replay);
-        }
-    }
 }
 
 /// Independent FP64 dot products/softmax, with the production dtype boundaries:
@@ -400,7 +215,8 @@ fn decode_maps_each_query_group_to_the_correct_kv_head() {
 fn unmasked_decode_preserves_prefill_tail_reset_and_cache_contents() {
     let device = Device::new_cuda(0).unwrap();
     for groups in [1, 4, 6] {
-        let mut layer = layer_shape(&device, DType::BF16, groups, 4, 256);
+        let mut layer =
+            layer_shape_with_policy(&device, DType::BF16, groups, 4, 256, false);
         layer.reserve_kv_cache(512).unwrap();
         let ids = {
             let (k, v) = layer.kv_cache.buffers.as_ref().unwrap();
@@ -528,7 +344,7 @@ fn grouped_decode_dispatch_preserves_reference_fallbacks() {
 #[test]
 #[ignore = "release CUDA attention operator benchmark; run separately from GPU tests"]
 fn measures_decode_attention_context() {
-    use crate::components::{CapturedGraph, DecodeProgram, write_metadata};
+    use crate::components::{CapturedGraph, PreparedProgram, write_metadata};
     use candle::cuda_backend::cudarc::driver::sys;
     use std::time::Instant;
     if cfg!(debug_assertions) {
@@ -596,7 +412,7 @@ fn measures_decode_attention_context() {
             ] {
                 let metadata = Tensor::zeros(2, DType::U32, &device).unwrap();
                 write_metadata(&metadata, [0, length as u32 - 1]).unwrap();
-                let mut program = DecodeProgram::new(&device).unwrap();
+                let mut program = PreparedProgram::new(&device).unwrap();
                 let output = program
                     .attention(
                         &q,
@@ -635,12 +451,14 @@ fn measures_decode_attention_context() {
                         f64::from(start.elapsed_ms(&end).unwrap()) * 1000. / 256.,
                     );
                 }
+                let launched_blocks =
+                    groups * 4 * capacity.div_ceil(block_size.tokens());
                 prepared_cases.push(serde_json::json!({
                     "query_heads":groups * 4,"kv_heads":4,"head_dim":256,
                     "live_length":length,"capacity":capacity,
                     "attention_block_size":block_size.tokens(),
                     "threads_per_block":256,
-                    "launched_blocks":groups * 4 * capacity.div_ceil(block_size.tokens()),
+                    "launched_blocks":launched_blocks,
                     "useful_blocks":groups * 4 * length.div_ceil(block_size.tokens()),
                     "gpu_us_per_replay":samples,
                     "iterations":256,"rounds":6,

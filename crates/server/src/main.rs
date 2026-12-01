@@ -58,18 +58,45 @@ fn run() -> Result<(), String> {
 /// The input args may specify a model directory or neither. The function returns a
 /// boxed inference engine or a string error when model loading fails.
 fn load_engine(parsed: &ServerArgs) -> Result<Box<dyn ChatInferenceEngine>, String> {
+    if parsed.native_gdn_prefill && parsed.model_path.is_none() {
+        return Err("--native-gdn-prefill requires --model".to_owned());
+    }
+    if parsed.gdn_prefill_warps.is_some() && parsed.model_path.is_none() {
+        return Err("--gdn-prefill-warps requires --model".to_owned());
+    }
+    if parsed.fp8_decode_attention.is_explicit() && parsed.model_path.is_none() {
+        return Err("FP8 decode attention tile override requires --model".to_owned());
+    }
+    if parsed.fp8_moe_config.is_some() && parsed.model_path.is_none() {
+        return Err("grouped FP8 MoE override requires --model".to_owned());
+    }
+    if parsed
+        .fp8_decode_kernel
+        .is_some_and(|kernel| kernel != tau_engine::Fp8DecodeKernel::Baseline)
+        && parsed.model_path.is_none()
+    {
+        return Err("--fp8-decode-kernel requires --model".to_owned());
+    }
+    if parsed.dtype == DTypePreference::FP8 && parsed.model_path.is_none() {
+        return Err("--dtype fp8 requires --model".to_owned());
+    }
+    if parsed
+        .fp8_prefill_kernel
+        .is_some_and(|kernel| kernel != tau_engine::Fp8PrefillKernel::Baseline)
+        && parsed.model_path.is_none()
+    {
+        return Err("--fp8-prefill-kernel requires --model".to_owned());
+    }
     if parsed.moe_decode_options.is_some() && parsed.model_path.is_none() {
         return Err("--moe-decode-config requires --model".to_owned());
     }
     if parsed.moe_prefill_config.is_some() && parsed.model_path.is_none() {
         return Err("--moe-prefill-config requires --model".to_owned());
     }
-    if parsed.attention_block_size != tau_engine::AttentionBlockSize::default()
-        && parsed.model_path.is_none()
-    {
+    if parsed.attention_block_size.is_some() && parsed.model_path.is_none() {
         return Err("--attention-block-size requires --model".to_owned());
     }
-    if (parsed.chat_template.is_some() || parsed.chat_template_name.is_some())
+    if (parsed.chat_template_file.is_some() || parsed.chat_template_name.is_some())
         && parsed.model_path.is_none()
     {
         return Err("chat template selection requires --model".to_owned());
@@ -80,8 +107,10 @@ fn load_engine(parsed: &ServerArgs) -> Result<Box<dyn ChatInferenceEngine>, Stri
             parsed.cuda_graph
         ));
     }
-    if parsed.device == DevicePreference::Cpu && parsed.dtype == DTypePreference::BF16 {
-        return Err(DTypePreference::cpu_bf16_error());
+    // Explicit CPU requests reject accelerator-only precision before model or
+    // device initialization. Automatic device selection is checked after resolve.
+    if parsed.device == DevicePreference::Cpu {
+        parsed.dtype.resolve(true)?;
     }
 
     let resolved_device = match (&parsed.model_path, parsed.device) {
@@ -114,6 +143,43 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
     use tau_engine::{ChatMessage, ChatOptions};
+
+    /// An implicit FP8 performance default must not become an explicit FP8-only
+    /// request when ordinary no-model startup selects the loopback engine.
+    #[test]
+    fn loads_loopback_when_fp8_override_is_omitted() {
+        let args = parse_args(std::iter::empty(), "tau-server").unwrap();
+        assert!(load_engine(&args).is_ok());
+    }
+
+    /// Retired startup modes must fail parsing rather than silently skip serving.
+    #[test]
+    fn rejects_removed_load_only_option() {
+        for flag in ["--load-only", "--load-only=true"] {
+            let error =
+                parse_args([flag.to_owned()].into_iter(), "tau-server").unwrap_err();
+            assert!(error.contains("Usage:"), "{error}");
+            assert!(!usage("tau-server").contains("--load-only"));
+        }
+    }
+
+    /// FP8 is model-backed inference, so it cannot select the loopback engine.
+    #[test]
+    fn fp8_requires_a_model_and_rejects_cpu_before_loading() {
+        let parse = |args: &[&str]| {
+            parse_args(args.iter().map(|value| String::from(*value)), "tau-server")
+                .unwrap()
+        };
+        let args = parse(&["--dtype", "fp8"]);
+        assert!(
+            load_engine(&args)
+                .err()
+                .unwrap()
+                .contains("requires --model")
+        );
+        let args = parse(&["--model", "/absent", "--dtype", "fp8", "--device", "cpu"]);
+        assert!(load_engine(&args).err().unwrap().contains("--device cpu"));
+    }
 
     /// Explicit tiles cannot disappear into loopback or a CPU reference engine.
     #[test]
@@ -154,7 +220,7 @@ mod tests {
     #[test]
     fn chat_template_requires_a_model() {
         let args = parse_args(
-            ["--chat-template=chat.jinja".to_owned()].into_iter(),
+            ["--chat-template-file=chat.jinja".to_owned()].into_iter(),
             "tau-server",
         )
         .unwrap();

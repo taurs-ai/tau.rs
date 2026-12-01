@@ -4,6 +4,7 @@ use crate::http_response::{HttpResponse, json_escape};
 mod request;
 pub(super) use request::ChatCompletionError;
 use request::parse_chat_completion_request;
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tau_chat::{ChatCompletion, ChatOptions};
@@ -43,7 +44,12 @@ pub(super) fn chat_completions(
     if request.stream {
         Ok(HttpResponse::ok(
             "text/event-stream; charset=utf-8",
-            openai_chat_completion_stream(engine.model_id(), &completion, &metadata),
+            openai_chat_completion_stream(
+                engine.model_id(),
+                &completion,
+                &metadata,
+                request.include_stream_usage,
+            ),
         ))
     } else {
         Ok(HttpResponse::ok(
@@ -119,8 +125,9 @@ fn openai_chat_completion_stream(
     model: &str,
     completion: &ChatCompletion,
     metadata: &ChatResponseMetadata,
+    include_usage: bool,
 ) -> String {
-    format!(
+    let mut response = format!(
         concat!(
             "data: {{",
             "\"id\":\"{}\",",
@@ -154,8 +161,7 @@ fn openai_chat_completion_stream(
             "\"delta\":{{}},",
             "\"finish_reason\":\"{}\"",
             "}}]",
-            "}}\n\n",
-            "data: [DONE]\n\n"
+            "}}\n\n"
         ),
         json_escape(&metadata.id),
         metadata.created,
@@ -168,7 +174,29 @@ fn openai_chat_completion_stream(
         metadata.created,
         json_escape(model),
         completion.finish_reason().as_str(),
-    )
+    );
+    if include_usage {
+        let prompt = completion.prompt_tokens();
+        let generated = completion.completion_tokens();
+        write!(
+            &mut response,
+            concat!(
+                "data: {{\"id\":\"{}\",\"object\":\"chat.completion.chunk\",",
+                "\"created\":{},\"model\":\"{}\",\"choices\":[],",
+                "\"usage\":{{\"prompt_tokens\":{},\"completion_tokens\":{},",
+                "\"total_tokens\":{}}}}}\n\n"
+            ),
+            json_escape(&metadata.id),
+            metadata.created,
+            json_escape(model),
+            prompt,
+            generated,
+            prompt + generated,
+        )
+        .expect("writing a usage event to a String cannot fail");
+    }
+    response.push_str("data: [DONE]\n\n");
+    response
 }
 
 #[cfg(test)]

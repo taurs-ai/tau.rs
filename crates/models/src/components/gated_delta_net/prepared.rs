@@ -5,6 +5,7 @@
 //! capture and replay remain in the decoder owner.
 
 use super::{GatedDeltaNet, GdnPrefillState};
+use crate::components::PreparedProgram;
 use candle::{DType, Result as CandleResult, Tensor, Var};
 
 impl GatedDeltaNet {
@@ -13,21 +14,47 @@ impl GatedDeltaNet {
     /// into a retained output slot, avoiding a new output allocation on each run.
     pub(crate) fn prepare_decode_program(
         &mut self,
-        program: &mut crate::components::DecodeProgram,
+        program: &mut crate::components::PreparedProgram,
         input: &Tensor,
     ) -> CandleResult<Tensor> {
+        if !self.supports_prepared_decode(input) {
+            candle::bail!("unsupported prepared GDN projections or input")
+        }
         self.prepare_optimized_decode()?;
         let op = self
             .optimized_decode
             .as_ref()
             .ok_or_else(|| candle::Error::Msg("native GDN unavailable".to_owned()))?;
-        let qkvz = program.linear(input, &op.qkvz_proj)?;
-        let ba = program.linear(input, &op.ba_proj)?;
+        let projections = self
+            .packed_projections
+            .as_ref()
+            .ok_or_else(|| candle::Error::Msg("packed GDN unavailable".to_owned()))?;
+        let (qkvz, ba) =
+            if projections.qkvz_proj.is_fp8() || projections.ba_proj.is_fp8() {
+                // Native FP8 quantization and GEMM use scratch ordered on the main stream.
+                (
+                    projections.qkvz_proj.prepare(program, input)?,
+                    projections.ba_proj.prepare(program, input)?,
+                )
+            } else {
+                // The independent cuBLAS calls fork for B/A and rejoin before the core.
+                program.prepare_decode_fork(
+                    |branch| projections.qkvz_proj.prepare(branch, input),
+                    |branch| projections.ba_proj.prepare(branch, input),
+                )?
+            };
+        #[cfg(test)]
+        {
+            crate::test_support::tensor_capture::tensor("gdn-qkvz", &qkvz);
+            crate::test_support::tensor_capture::tensor("gdn-ba", &ba);
+        }
         let output = program.buffer((1, 1, self.value_width))?;
         let target = output.clone();
-        let runner = op.runner.clone();
+        let runner = op.clone();
         program.push(Box::new(move || runner.forward_into(&qkvz, &ba, &target)));
-        program.linear(&output, &self.out_proj)
+        #[cfg(test)]
+        crate::test_support::tensor_capture::tensor("gdn-core-output", &output);
+        self.out_proj.prepare(program, &output)
     }
 
     /// Restores native state into Candle tensors before a composed prefill/fallback
@@ -41,7 +68,7 @@ impl GatedDeltaNet {
                 "Gated DeltaNet native state is active without a runner".to_owned(),
             )
         })?;
-        let (conv_state, recurrent_state) = optimized.runner.export_state()?;
+        let (conv_state, recurrent_state) = optimized.export_state()?;
         self.conv_state = Some(conv_state);
         self.recurrent_state = Some(recurrent_state);
         self.optimized_state_active = false;
@@ -49,9 +76,14 @@ impl GatedDeltaNet {
     }
 
     /// A prefill graph captures the same multi-token computation as eager prefill.
-    pub(crate) fn supports_prefill_graph(&self, xs: &Tensor) -> bool {
-        self.optimized_decode.is_some()
-            && xs.dtype() == DType::BF16
+    pub(crate) fn supports_prefill_graph(
+        &self,
+        xs: &Tensor,
+        activation_dtype: DType,
+    ) -> bool {
+        !self.precision.packed_prefill
+            && self.optimized_decode.is_some()
+            && activation_dtype == DType::BF16
             && xs.device().same_device(self.conv_weight.device())
             && xs.is_contiguous()
             && xs.dims3().is_ok_and(|(batch, length, hidden)| {
@@ -115,9 +147,19 @@ impl GatedDeltaNet {
         &self,
         state: &GdnPrefillState,
     ) -> impl FnMut(&Tensor) -> CandleResult<Tensor> + use<> {
-        // Clone handles to the four persistent buffers, not their contents:
-        // convolution history and recurrent memory each have an input/output pair.
-        // The decoder can update these same input buffers before every replay.
+        // The closure retains the persistent buffers. Staged prefill reads the
+        // input pair and produces the output pair. Bound prefill reads and
+        // advances the output pair after cold warm-up restores its contents.
+        self.prefill_operation_with_storage(state, false)
+    }
+
+    /// The direct capture retains the authoritative output slots between replays.
+    /// The decoder restores its cold warm-up and seeds transitions outside replay.
+    pub(crate) fn prefill_operation_with_storage(
+        &self,
+        state: &GdnPrefillState,
+        inplace: bool,
+    ) -> impl FnMut(&Tensor) -> CandleResult<Tensor> + use<> {
         let state = state.clone();
         // Build a private prefill GDN whose cache assignments cannot change
         // the original layer's cache fields. Weight clones share immutable tensor
@@ -134,6 +176,7 @@ impl GatedDeltaNet {
             out_proj: self.out_proj.clone(),
             // Preserve the dimensions and activations used by ordinary prefill.
             hidden_size: self.hidden_size,
+            precision: self.precision,
             conv_activation: self.conv_activation,
             gate_activation: self.gate_activation,
             num_key_heads: self.num_key_heads,
@@ -150,9 +193,18 @@ impl GatedDeltaNet {
             conv_state: None,
             recurrent_state: None,
             optimize_prefill: self.optimize_prefill,
+            fuse_projected_prefill: self.fuse_projected_prefill,
+            legacy_bf16_producer: self.legacy_bf16_producer,
+            flashinfer_prefill: self.flashinfer_prefill,
+            trace_prefill: self.trace_prefill,
+            inplace_prefill: inplace,
+            register_b64_prefill: self.register_b64_prefill,
+            block_prefill: self.block_prefill,
+            prefill_warps: self.prefill_warps,
             reference_precision: self.reference_precision,
             #[cfg(test)]
             prefill_qk_rounding_override: self.prefill_qk_rounding_override,
+            packed_projections: self.packed_projections.clone(),
             optimized_decode: None,
             optimized_state_active: false,
         };
@@ -160,32 +212,87 @@ impl GatedDeltaNet {
         // Replay runs only the recorded GPU work, not these Rust assignments. The
         // recorded operations therefore must read/write the fixed state buffers.
         move |xs| {
-            // Attach views of the incoming state without copying or modifying it.
-            // Always start from these inputs, not a previous warm-up's outputs.
-            // Separate output slots ensure warm-up cannot advance the input state
-            // and accidentally make the first real replay process the chunk twice.
-            compute.conv_state = Some(state.conv_input.as_detached_tensor());
-            compute.recurrent_state = Some(state.recurrent_input.as_detached_tensor());
+            // The selected incoming slot addresses are fixed through replay.
+            // The layer graph owner seeds them from the authoritative state.
+            let (conv, recurrent) = if inplace {
+                (&state.conv_output, &state.recurrent_output)
+            } else {
+                (&state.conv_input, &state.recurrent_input)
+            };
+            compute.conv_state = Some(conv.as_detached_tensor());
+            compute.recurrent_state = Some(recurrent.as_detached_tensor());
             // Run projections, causal convolution, gated recurrence, normalization,
             // and output projection for this chunk. The composed path uses the
             // same prefill convolution policy as eager execution. It produces
             // hidden activations and replaces compute's caches with the final state.
             let output = compute.forward_composed(xs)?;
-            // Copy final state into persistent output slots; these device copies
-            // become graph operations too. take() empties the private cache fields
-            // and releases their temporary tensor handles after each copy is queued,
-            // so a successful capture does not retain graph-created state temporaries
-            // in the closure. Successful computation populates both caches.
-            state.conv_output.set(&compute.conv_state.take().unwrap())?;
-            state
-                .recurrent_output
-                .set(&compute.recurrent_state.take().unwrap())?;
+            // Release the composed layer's temporary state handles before the
+            // capture ends. The in-place producer already updated the retained
+            // pair. The staged producer needs to copy both results into it.
+            let conv = compute.conv_state.take().unwrap();
+            let recurrence = compute.recurrent_state.take().unwrap();
+            if !inplace {
+                state.conv_output.set(&conv)?;
+                state.recurrent_output.set(&recurrence)?;
+            }
             // Return GDN hidden activations, not logits or a complete decoder layer.
             // The outer graph adds layer norms, residuals and MLP computation. After
             // replay, the decoder publishes the state output slots on the original
             // GDN so the next chunk, eager tail or native decode can continue.
             Ok(output)
         }
+    }
+
+    /// A shared BF16 graph requires a C256 launcher with in-place state support.
+    pub(crate) fn supports_inplace_prefill(&self) -> bool {
+        self.flashinfer_prefill
+            .is_some_and(|backend| backend.supports_tokens(256))
+            || (self.legacy_bf16_producer && self.register_b64_prefill)
+    }
+
+    /// Imports a foreign eager/decode state once. Consecutive replays already
+    /// own the current contents of these slots. A fresh request clears them.
+    pub(crate) fn seed_inplace_prefill(
+        &mut self,
+        state: &GdnPrefillState,
+    ) -> CandleResult<()> {
+        self.materialize_optimized_state()?;
+        match (&self.conv_state, &self.recurrent_state) {
+            (Some(conv), Some(memory)) => {
+                if conv.id() != state.conv_output.as_tensor().id() {
+                    state.conv_output.set(conv)?;
+                }
+                if memory.id() != state.recurrent_output.as_tensor().id() {
+                    state.recurrent_output.set(memory)?;
+                }
+            }
+            (None, None) => {
+                PreparedProgram::zero_now(&state.conv_output)?;
+                PreparedProgram::zero_now(&state.recurrent_output)?;
+            }
+            _ => candle::bail!("incomplete GDN state before direct prefill"),
+        }
+        Ok(())
+    }
+
+    /// Cold warm-up mutates the same state slots as replay. Keep the original
+    /// values in the otherwise unused input pair until warm-up has finished.
+    pub(crate) fn save_inplace_warmup(state: &GdnPrefillState) -> CandleResult<()> {
+        state.conv_input.set(&state.conv_output)?;
+        state.recurrent_input.set(&state.recurrent_output)
+    }
+
+    /// Restores the state that the first real replay must consume.
+    pub(crate) fn restore_inplace_warmup(state: &GdnPrefillState) -> CandleResult<()> {
+        state.conv_output.set(&state.conv_input)?;
+        state.recurrent_output.set(&state.recurrent_input)
+    }
+
+    /// Captured state tensors keep stable identities for consecutive replay.
+    pub(crate) fn publish_inplace_prefill(&mut self, state: &GdnPrefillState) {
+        self.conv_state = Some(state.conv_output.as_tensor().clone());
+        self.recurrent_state = Some(state.recurrent_output.as_tensor().clone());
+        self.optimized_state_active = false;
     }
 
     /// Copies prefill state into retained native buffers, or zeroes them when absent.
@@ -201,7 +308,7 @@ impl GatedDeltaNet {
         let optimized = self.optimized_decode.as_ref().ok_or_else(|| {
             candle::Error::Msg("Gated DeltaNet has no native decode runner".to_owned())
         })?;
-        optimized.runner.seed_state(conv_state, recurrent_state)?;
+        optimized.seed_state(conv_state, recurrent_state)?;
         self.conv_state = None;
         self.recurrent_state = None;
         self.optimized_state_active = true;
@@ -236,12 +343,20 @@ impl GatedDeltaNet {
                 "Gated DeltaNet input does not support prepared native decode"
             )
         }
-        optimized.forward(xs, &self.out_proj)
+        self.packed_projections
+            .as_ref()
+            .ok_or_else(|| candle::Error::Msg("packed GDN unavailable".to_owned()))?
+            .forward(xs, optimized, &self.out_proj)
     }
 
     /// Checks the native contract without changing state or creating a graph.
     pub(crate) fn supports_prepared_decode(&self, xs: &Tensor) -> bool {
-        self.optimized_decode
+        self.packed_projections.as_ref().is_some_and(|p| {
+            p.qkvz_proj.supports_prepared_input(xs)
+                && p.ba_proj.supports_prepared_input(xs)
+                && self.out_proj.supports_prepared_weights()
+        }) && self
+            .optimized_decode
             .as_ref()
             .is_some_and(|op| op.supports_input(xs))
     }
@@ -265,7 +380,12 @@ impl GatedDeltaNet {
             })?
             .clone();
         let out_proj = self.out_proj.clone();
-        Ok(move |xs: &Tensor| optimized.forward(xs, &out_proj))
+        let projections = self
+            .packed_projections
+            .as_ref()
+            .ok_or_else(|| candle::Error::Msg("packed GDN unavailable".to_owned()))?
+            .clone();
+        Ok(move |xs: &Tensor| projections.forward(xs, &optimized, &out_proj))
     }
 
     /// Independent snapshots for restoring state advanced by capture warm-up.
@@ -277,17 +397,12 @@ impl GatedDeltaNet {
                     "Gated DeltaNet has no native decode runner".to_owned(),
                 )
             })?
-            .runner
             .export_state()
     }
 
     #[cfg(test)]
     pub(crate) fn optimized_state_addresses(&self) -> CandleResult<(u64, u64)> {
-        self.optimized_decode
-            .as_ref()
-            .unwrap()
-            .runner
-            .state_addresses()
+        self.optimized_decode.as_ref().unwrap().state_addresses()
     }
 
     #[cfg(test)]

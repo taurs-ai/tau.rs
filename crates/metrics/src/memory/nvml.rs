@@ -83,6 +83,23 @@ impl Nvml {
         Ok(nvml)
     }
 
+    /// Enumerates resident CUDA processes for an external validation observer.
+    /// Request metrics still filter the current PID; validation records the full
+    /// list so another process cannot silently contaminate a footprint run.
+    pub(super) fn process_samples(&mut self) -> Result<Vec<(u32, u64)>, String> {
+        let count = query_processes(self.processes, self.device, &mut self.buffer)?;
+        self.buffer[..count]
+            .iter()
+            .map(|info| {
+                if info.used_gpu_memory == u64::MAX {
+                    Err("NVML process VRAM measurement is unavailable".to_owned())
+                } else {
+                    Ok((info.pid, info.used_gpu_memory))
+                }
+            })
+            .collect()
+    }
+
     pub(super) fn sample(&mut self) -> Result<u64, String> {
         process_memory(
             self.processes,
@@ -114,11 +131,28 @@ fn process_memory(
     buffer: &mut Vec<ProcessInfo>,
     pid: u32,
 ) -> Result<u64, String> {
-    // Process lists can grow between queries. Bound retries under process churn.
+    let count = query_processes(processes, device, buffer)?;
+    let info = buffer[..count]
+        .iter()
+        .find(|info| info.pid == pid)
+        .ok_or_else(|| "server PID is absent from NVML process list".to_owned())?;
+    if info.used_gpu_memory == u64::MAX {
+        return Err("NVML process VRAM measurement is unavailable".to_owned());
+    }
+    Ok(info.used_gpu_memory)
+}
+
+/// Shares one bounded NVML ABI query between in-process request sampling and
+/// external lifecycle validation. Returned entries retain their actual PIDs.
+fn query_processes(
+    processes: Processes,
+    device: *mut c_void,
+    buffer: &mut Vec<ProcessInfo>,
+) -> Result<usize, String> {
     for _ in 0..3 {
         let mut count = buffer.len() as c_uint;
-        // SAFETY: The function and handle come from live NVML on this worker.
-        // The buffer has count initialized entries of the documented _v3 ABI.
+        // SAFETY: The live function/handle and initialized buffer satisfy the
+        // NVML v3 enumeration ABI. The library owner outlives this query.
         let status = unsafe { processes(device, &mut count, buffer.as_mut_ptr()) };
         if status == NVML_ERROR_INSUFFICIENT_SIZE {
             buffer.resize(
@@ -128,17 +162,10 @@ fn process_memory(
             continue;
         }
         check("nvmlDeviceGetComputeRunningProcesses_v3", status)?;
-        let entries = buffer
-            .get(..count as usize)
-            .ok_or_else(|| "NVML returned an invalid process count".to_owned())?;
-        let info = entries
-            .iter()
-            .find(|info| info.pid == pid)
-            .ok_or_else(|| "server PID is absent from NVML process list".to_owned())?;
-        if info.used_gpu_memory == u64::MAX {
-            return Err("NVML process VRAM measurement is unavailable".to_owned());
+        if count as usize > buffer.len() {
+            return Err("NVML returned an invalid process count".to_owned());
         }
-        return Ok(info.used_gpu_memory);
+        return Ok(count as usize);
     }
     Err("NVML process list kept growing during sampling".to_owned())
 }

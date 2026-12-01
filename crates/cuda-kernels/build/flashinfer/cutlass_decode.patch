@@ -1,0 +1,161 @@
+--- a/cutlass_fused_moe_kernels.cuh
++++ b/cutlass_fused_moe_kernels.cuh
+@@ -1387,6 +1387,8 @@
+   }
+ }
+ 
++#include "tau_cutlass_decode_prepare.cuh"
++
+ // TODO Some of this setup could be cached
+ template <class T, class WeightType, class OutputType, class ScaleBiasType>
+ __global__ void computeStridesTmaWarpSpecializedKernel(
+@@ -4374,6 +4376,24 @@
+       needs_num_valid ? expert_first_token_offset_ + num_experts_per_node : nullptr;
+ 
+   auto expanded_num_rows = num_rows * experts_per_token;
++  const bool fused_decode = tau_cutlass_fused_decode != 0;
++  if (fused_decode) {
++    TLLM_CHECK_WITH_INFO(
++        (std::is_same_v<InputType, __nv_bfloat16> && std::is_same_v<T, __nv_bfloat16> &&
++         std::is_same_v<WeightType, __nv_bfloat16> &&
++         std::is_same_v<UnfusedGemmOutputType, __nv_bfloat16> &&
++         std::is_same_v<ScaleBiasType, __nv_bfloat16>),
++        "Fused decode preparation requires the BF16 CUTLASS runner");
++    TLLM_CHECK_WITH_INFO(
++        num_rows == 1 && experts_per_token == TauCutlassDecodePreparation::routes &&
++            start_expert == 0 && num_experts_per_node == full_num_experts &&
++            full_num_experts >= experts_per_token && full_num_experts < INT32_MAX - 31 &&
++            hidden_size > 0 && hidden_size <= INT32_MAX / experts_per_token &&
++            hidden_size % 8 == 0 && inter_size > 0 && inter_size <= INT32_MAX / 2 &&
++            !use_lora && !use_awq && !min_latency_mode && !enable_pdl && !enable_alltoall &&
++            !fc1_expert_biases_void && !fc2_expert_biases_void,
++        "Fused decode preparation requires one unquantized, unpartitioned BF16 token with top-8");
++  }
+ 
+   if (min_latency_mode) {
+     TLLM_CHECK(use_lora == false);
+@@ -4425,26 +4445,28 @@
+                 min_latency_params.active_expert_global_ids, enable_pdl);
+     sync_check_cuda_error(stream);
+   } else {
+-    bool fused_prologue_result = false;
+-    if (!use_sm90_mixed_input_gemm) {
+-      // WAR: fusedBuildExpertMapsSortFirstToken kernel will lead to illegal memory access for
+-      // W4AFP8
+-      fused_prologue_result = fusedBuildExpertMapsSortFirstToken(
+-          token_selected_experts, permuted_row_to_unpermuted_row_, unpermuted_row_to_permuted_row,
+-          expert_first_token_offset_, num_rows, num_experts_per_node, experts_per_token,
+-          start_expert, end_expert, enable_pdl, stream);
+-    }
+-
+-    if (!fused_prologue_result) {
+-      TLLM_LOG_TRACE("Falling back to unfused prologue");
+-      threeStepBuildExpertMapsSortFirstToken(
+-          token_selected_experts, permuted_token_selected_experts_, permuted_row_to_unpermuted_row_,
+-          unpermuted_row_to_permuted_row, expert_first_token_offset_, blocked_expert_counts_,
+-          blocked_expert_counts_cumsum_, blocked_row_to_unpermuted_row_, num_rows,
+-          num_experts_per_node, experts_per_token, start_expert, enable_pdl, stream);
+-    }
++    if (!fused_decode) {
++      bool fused_prologue_result = false;
++      if (!use_sm90_mixed_input_gemm) {
++        // WAR: fusedBuildExpertMapsSortFirstToken kernel will lead to illegal memory access for
++        // W4AFP8
++        fused_prologue_result = fusedBuildExpertMapsSortFirstToken(
++            token_selected_experts, permuted_row_to_unpermuted_row_, unpermuted_row_to_permuted_row,
++            expert_first_token_offset_, num_rows, num_experts_per_node, experts_per_token,
++            start_expert, end_expert, enable_pdl, stream);
++      }
++
++      if (!fused_prologue_result) {
++        TLLM_LOG_TRACE("Falling back to unfused prologue");
++        threeStepBuildExpertMapsSortFirstToken(
++            token_selected_experts, permuted_token_selected_experts_, permuted_row_to_unpermuted_row_,
++            unpermuted_row_to_permuted_row, expert_first_token_offset_, blocked_expert_counts_,
++            blocked_expert_counts_cumsum_, blocked_row_to_unpermuted_row_, num_rows,
++            num_experts_per_node, experts_per_token, start_expert, enable_pdl, stream);
++      }
+ 
+-    sync_check_cuda_error(stream);
++      sync_check_cuda_error(stream);
++    }
+ 
+     bool is_gated_activation = isGatedActivation(fc1_activation_type);
+ 
+@@ -4478,15 +4500,17 @@
+       humming_permuted_token_selected_experts = permuted_token_selected_experts_;
+       act_fp8_token_scale_ptr_array = alpha_scale_ptr_array_fc1_;
+     }
+-    expandInputRowsKernelLauncher(
+-        input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
+-        permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
+-        humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
+-        num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
+-        fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
+-        (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
+-        fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
+-        enable_pdl, stream);
++    if (!fused_decode) {
++      expandInputRowsKernelLauncher(
++          input_activations, gemm1_input_expand, token_topk_unpermuted_scales,
++          permuted_token_final_scales_, permuted_row_to_unpermuted_row_,
++          humming_permuted_token_selected_experts, num_rows, hidden_size, experts_per_token,
++          num_experts_per_node, quant_params, use_per_expert_act_scale, expert_first_token_offset_,
++          fc1_fp4_act_scale_, input_sf, swizzled_input_sf,
++          (use_w4afp8 && !use_fp8_input) ? quant_params.groupwise.fc1.act_scales : nullptr,
++          fp8_token_dequant_scale, fp8_expert_residual_scale, act_fp8_token_scale_ptr_array,
++          enable_pdl, stream);
++    }
+ 
+     int64_t* gemm_expert_first_token_offset = expert_first_token_offset_;
+     // Grouped FP8 block-scale GEMMs need at least one local row. For an empty EP
+@@ -4505,6 +4529,15 @@
+ 
+     sync_check_cuda_error(stream);
+ 
++    const TauCutlassDecodePreparation preparation{
++        reinterpret_cast<__nv_bfloat16 const*>(input_activations),
++        reinterpret_cast<__nv_bfloat16*>(gemm1_input_expand),
++        token_selected_experts, token_topk_unpermuted_scales,
++        permuted_row_to_unpermuted_row_, unpermuted_row_to_permuted_row,
++        expert_first_token_offset_, permuted_token_final_scales_,
++        num_experts_per_node, static_cast<int>(hidden_size),
++    };
++    TauCutlassPreparationScope scope(fused_decode ? &preparation : nullptr);
+     auto [gemm1_tma_ws_input, gemm2_tma_ws_input] = setupTmaWarpSpecializedInputs(
+         num_rows, expanded_num_rows, fc1_activation_type, hidden_size, unpadded_hidden_size,
+         inter_size, num_experts_per_node, input_activations_void, input_sf, final_output,
+@@ -4636,6 +4669,23 @@
+   layout_info1.fpX_block_scaling_type = getScalingType();
+   layout_info2.fpX_block_scaling_type = getScalingType();
+ 
++  if (auto* preparation = tau_cutlass_decode_workspace) {
++    const TauCutlassTmaPreparation first{
++        layout_info1, reinterpret_cast<__nv_bfloat16 const*>(gemm1_in),
++        reinterpret_cast<__nv_bfloat16 const*>(weights1),
++        reinterpret_cast<__nv_bfloat16*>(gemm1_output),
++        static_cast<int>(gemm1_n), static_cast<int>(gemm1_k),
++    };
++    const TauCutlassTmaPreparation second{
++        layout_info2, reinterpret_cast<__nv_bfloat16 const*>(gemm2_in),
++        reinterpret_cast<__nv_bfloat16 const*>(weights2),
++        reinterpret_cast<__nv_bfloat16*>(gemm2_output),
++        static_cast<int>(gemm2_n), static_cast<int>(gemm2_k),
++    };
++    tau_launch_cutlass_decode_prepare<true>(*preparation, first, second, stream);
++    return std::make_pair(layout_info1, layout_info2);
++  }
++
+   // Use a smaller block size to spread work across multiple SMs. Each thread handles one expert,
+   // so we only need num_experts_per_node threads total. With 1 warp per block, 128 experts
+   // yields 4 blocks across 4 SMs instead of 1 block on 1 SM.
+@@ -4710,6 +4760,9 @@
+   gemm2_tma_ws_input.enable_pdl = enable_pdl;
+   if (!moe_gemm_runner_.isTmaWarpSpecialized(*gemm1_config_) &&
+       !moe_gemm_runner_.isTmaWarpSpecialized(*gemm2_config_)) {
++    if (auto* preparation = tau_cutlass_decode_workspace) {
++      tau_launch_cutlass_decode_prepare<false>(*preparation, {}, {}, stream);
++    }
+     return std::make_pair(gemm1_tma_ws_input, gemm2_tma_ws_input);
+   }
+ 

@@ -1,45 +1,41 @@
-//! Architecture façades, reusable model components, and loading utilities.
+//! Model construction and execution for the inference engine.
+//!
+//! - `architectures/` defines model families and composes their layers.
+//! - `components/` provides reusable tensor operations and CUDA launchers.
+//! - `loader/` validates and opens model packages and selects the constructor.
+//! - `options/` carries the caller's construction and execution choices.
+//! - `interface/` exposes inference, state controls, and graph reporting.
 
+mod architectures;
 pub(crate) mod components;
 pub mod dtype;
-mod error;
-mod facade;
-mod generation_config;
 mod interface;
 mod loader;
-mod metadata;
-mod observations;
 mod options;
-pub(crate) mod qwen2;
-pub(crate) mod qwen3;
-pub(crate) mod qwen3_5;
-pub(crate) mod qwen3_5_common;
-pub(crate) mod qwen3_5_moe;
-pub mod safetensors;
-pub(crate) mod tensor_contract;
-mod tokenizer;
 
 #[cfg(test)]
 mod test_support;
 
-pub use dtype::ModelDType;
-pub use error::ModelLoadError;
-pub use options::CudaGraphStats;
-pub(crate) use options::GraphPhase;
-pub use options::{AttentionBlockSize, CudaGraphMode, ModelLoadOptions};
+pub use architectures::qwen3::Qwen3ForCausalLM;
+pub use architectures::qwen3_5_common::facade::{Qwen3_5Model, Qwen3_5MoeModel};
+pub use dtype::{ModelDType, WeightDType};
+pub use loader::ModelLoadError;
+pub use loader::checkpoint::{fp8, safetensors};
+pub use options::{
+    AttentionBlockSize, CudaGraphMode, Fp8DecodeAttentionConfig, ModelLoadOptions,
+};
 pub use safetensors::{ModelShard, TensorInfo};
 pub use tau_cuda_kernels::{
+    Fp8DecodeKernel, Fp8MoeConfig, Fp8MoeKernel, Fp8PrefillKernel, GdnPrefillWarps,
     MoeDecodeConfig, MoeDecodeOptions, MoeDecodeProfile, MoeDecodeResolution,
     MoeDecodeSelection, MoePrefillConfig, MoePrefillTile,
 };
 
 pub use components::new_capture_device;
-pub use facade::{Qwen3_5Model, Qwen3_5MoeModel};
-pub use generation_config::{DEFAULT_MAX_NEW_TOKENS, GenerationConfig};
-pub use interface::CausalLanguageModel;
+pub(crate) use interface::GraphPhase;
+pub use interface::{CausalLanguageModel, CudaGraphStats, PreparedAttentionCapacity};
+pub use loader::generation_config::{DEFAULT_MAX_NEW_TOKENS, GenerationConfig};
+pub use loader::metadata::{ModelConfig, load_model_config};
 pub use loader::{LoadedCausalModel, LoadedModel, load_model, load_model_with_options};
-pub use metadata::{ModelConfig, load_model_config};
-pub use qwen2::Qwen2ForCausalLM;
-pub use qwen3::Qwen3ForCausalLM;
 
-pub use tokenizer::{load_tokenizer, validate_tokenizer};
+pub use loader::tokenizer::{load_tokenizer, validate_tokenizer};

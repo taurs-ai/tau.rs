@@ -75,13 +75,23 @@ __global__ void scatter(const float* routes, int* meta, const int* offsets,
 
 // Restore token order after down projections wrote canonical token/rank slots.
 // Invalid plans fail closed without consuming uninitialized contribution rows.
-__global__ void combine(const __nv_bfloat16* contributions,
+template <typename Contribution>
+__global__ void combine(const Contribution* contributions,
     __nv_bfloat16* output, const int* meta, int rows, int width) {
     int column = blockIdx.x * blockDim.x + threadIdx.x, token = blockIdx.y;
     if (column >= width) return;
     output[(size_t)token * width + column] = meta[Status]
         ? __float2bfloat16_rn(NAN)
         : tau_moe::combine_ranked(contributions + (size_t)token * TopK * width, width, column);
+}
+template <typename Contribution>
+int launch_combine(const Contribution* contributions, void* output,
+    const int* meta, int rows, int width, void* stream) {
+    if (!contributions || !output || !meta || rows <= 0 || rows > 65535 || width <= 0)
+        return (int)cudaErrorInvalidValue;
+    combine<<<dim3((width + 255) / 256, rows), 256, 0, (cudaStream_t)stream>>>(
+        contributions, (__nv_bfloat16*)output, meta, rows, width);
+    return (int)cudaGetLastError();
 }
 }
 
@@ -103,12 +113,14 @@ extern "C" int tau_launch_moe_prefill_dispatch(const float* routes, int* meta,
     return (int)cudaGetLastError();
 }
 
-// The routed prefill owner calls this only after all grouped expert stores.
+// Grouped FP8 prefill consumes its BF16 contribution buffer.
 extern "C" int tau_launch_moe_prefill_combine(const void* contributions,
     void* output, const int* meta, int rows, int width, void* stream) {
-    if (!contributions || !output || !meta || rows <= 0 || rows > 65535 || width <= 0)
-        return (int)cudaErrorInvalidValue;
-    combine<<<dim3((width + 255) / 256, rows), 256, 0, (cudaStream_t)stream>>>(
-        (const __nv_bfloat16*)contributions, (__nv_bfloat16*)output, meta, rows, width);
-    return (int)cudaGetLastError();
+    return launch_combine((const __nv_bfloat16*)contributions, output, meta, rows, width, stream);
+}
+
+// Grouped BF16 prefill retains its weighted FC2 results in FP32.
+extern "C" int tau_launch_moe_prefill_combine_fp32(const float* contributions,
+    void* output, const int* meta, int rows, int width, void* stream) {
+    return launch_combine(contributions, output, meta, rows, width, stream);
 }

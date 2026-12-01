@@ -55,6 +55,18 @@ pub(crate) struct PartialRotaryEmbedding {
 }
 
 impl PartialRotaryEmbedding {
+    /// Supplies the actual coefficient row to same-input numerical replays.
+    /// Tests use these stored bits rather than recomputing trigonometric tables.
+    #[cfg(test)]
+    pub(crate) fn validation_coefficients(
+        &self,
+        position: usize,
+    ) -> CandleResult<(Tensor, Tensor)> {
+        Ok((
+            self.cos.narrow(0, position, 1)?,
+            self.sin.narrow(0, position, 1)?,
+        ))
+    }
     /// Borrows the retained coefficient tables for a fused prepared operation.
     pub(super) fn prepared_parameters(&self) -> (&Tensor, &Tensor, usize) {
         (&self.cos, &self.sin, self.rotary_dim)
@@ -66,7 +78,7 @@ impl PartialRotaryEmbedding {
     #[cfg(test)]
     pub(crate) fn prepare_decode_program(
         &self,
-        program: &mut super::DecodeProgram,
+        program: &mut super::PreparedProgram,
         input: &Tensor,
         metadata: &Tensor,
         dim: usize,

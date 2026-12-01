@@ -2,7 +2,11 @@
 //! The 12.5 KiB fixture retains sixteen tokens of one head, before normalization;
 //! its source identities and reduction scope live beside the safetensors data.
 
+mod flashinfer;
+
+use super::super::cuda;
 use super::*;
+use crate::components::rms_norm::GatedRmsNorm;
 
 fn operands(device: &Device) -> HashMap<String, Tensor> {
     candle::safetensors::load_buffer(
@@ -35,6 +39,151 @@ fn reference(
 
 fn flat(tensor: &Tensor) -> Vec<f32> {
     tensor.flatten_all().unwrap().to_vec1().unwrap()
+}
+
+/// Checks the B200-discovered rounding boundaries on any local test device.
+/// The fixture freezes the reference's isolated convolution and norm outputs.
+/// Each alternate precision must change a result on the same inputs.
+fn check_bf16_reference_storage(device: &Device) {
+    let tensors = candle::safetensors::load_buffer(
+        include_bytes!("fixtures/gdn_bf16_sglang_sm100.safetensors"),
+        device,
+    )
+    .unwrap();
+    let bits = |tensor: &Tensor| {
+        tensor
+            .flatten_all()
+            .unwrap()
+            .to_vec1::<half::bf16>()
+            .unwrap()
+            .iter()
+            .map(|value| value.to_bits())
+            .collect::<Vec<_>>()
+    };
+    let input = &tensors["conv_input"];
+    let history = &tensors["conv_history"];
+    let weight = &tensors["conv_weight"];
+    let optimize = device.is_cuda();
+    if optimize {
+        assert!(cuda::supports_reference_convolution(input, history, weight));
+    }
+    let (convolved, next) = super::super::convolution::forward_with_precision(
+        input,
+        weight,
+        Some(history),
+        Activation::Silu,
+        optimize,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(bits(&convolved), bits(&tensors["conv_output"]));
+    assert_eq!(bits(&next), bits(&tensors["conv_next"]));
+    // Use F32 for the alternate-precision control on both devices. CPU grouped
+    // convolution requires F32, which also avoids any product storage round.
+    let (full_precision, _) = super::super::convolution::forward_with_precision(
+        &input.to_dtype(DType::F32).unwrap(),
+        &weight.to_dtype(DType::F32).unwrap(),
+        Some(&history.to_dtype(DType::F32).unwrap()),
+        Activation::Silu,
+        false,
+        false,
+        false,
+    )
+    .unwrap();
+    assert_ne!(
+        bits(&full_precision.to_dtype(DType::BF16).unwrap()),
+        bits(&convolved)
+    );
+
+    let readout = tensors["norm_readout"].to_dtype(DType::F32).unwrap();
+    let gate = &tensors["norm_gate"];
+    let gain = &tensors["norm_gain_f32"];
+    let bf16_gain = gain.to_dtype(DType::BF16).unwrap();
+    if optimize {
+        assert!(cuda::supports_prefill_norm(
+            &readout, gate, &bf16_gain, 1e-6
+        ));
+    }
+    let normalize = |gain| {
+        GatedRmsNorm::from_weight(gain, 1e-6)
+            .forward_prefill(&readout, gate, &Activation::Silu, optimize)
+            .unwrap()
+    };
+    let normalized = normalize(bf16_gain);
+    assert_eq!(bits(&normalized), bits(&tensors["norm_output"]));
+    assert_ne!(bits(&normalize(gain.clone())), bits(&normalized));
+}
+
+#[test]
+fn bf16_reference_storage_boundaries_match_frozen_operands_on_cpu() {
+    check_bf16_reference_storage(&Device::Cpu);
+}
+
+#[test]
+fn bf16_reference_storage_boundaries_match_frozen_operands_on_cuda() {
+    check_bf16_reference_storage(&Device::new_cuda(0).unwrap());
+}
+
+/// Exercises the ordinary dense BF16 gate with trained logits from the two
+/// H200 prefixes. Both logits expose premature BF16 rounding in the sigmoid.
+#[test]
+fn dense_bf16_prefill_stores_beta_after_fp32_sigmoid() {
+    use crate::test_support::tensor_capture::{self as capture, Value};
+    use half::bf16;
+
+    let device = Device::new_cuda(0).unwrap();
+    let mut config = cuda_test_config();
+    config.key_head_dim = 128;
+    config.value_head_dim = 128;
+    let logits = [2.609375_f32, 3.609375];
+    let basis = |leading: [f32; 2]| {
+        let rows = leading.len();
+        let mut values = vec![0.0; rows * config.hidden_size];
+        for (row, value) in values.chunks_mut(config.hidden_size).zip(leading) {
+            row[0] = value;
+        }
+        Tensor::from_vec(values, (rows, config.hidden_size), &device)
+            .unwrap()
+            .to_dtype(DType::BF16)
+            .unwrap()
+    };
+    let mut tensors = test_tensors(&config, &device);
+    tensors.insert("in_proj_b.weight".to_owned(), basis(logits));
+    let input = basis([1.0, -1.0]).unsqueeze(0).unwrap();
+    let expected = [logits[0], logits[1], -logits[0], -logits[1]]
+        .map(|logit| bf16::from_f32(1.0 / (1.0 + (-logit).exp())));
+    assert_eq!(expected[0], bf16::from_f32(0.9296875));
+    assert_eq!(expected[1], bf16::from_f32(0.97265625));
+
+    for optimize in [false, true] {
+        let mut layer = GatedDeltaNet::new(
+            &config,
+            optimize,
+            VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device),
+        )
+        .unwrap();
+        assert!(!layer.reference_precision);
+        capture::begin_selected(vec!["gdn-beta".to_owned()]);
+        let observed = layer.forward(&input).unwrap();
+        let stages = capture::finish();
+        let Value::Tensor(beta) = &stages["gdn-beta"] else {
+            panic!("prefill beta must be a tensor");
+        };
+        assert_eq!(beta.dtype(), DType::BF16);
+        assert_eq!(beta.dims(), &[1, 2, 2]);
+        assert_eq!(
+            beta.flatten_all().unwrap().to_vec1::<bf16>().unwrap(),
+            expected
+        );
+
+        let conv = layer.conv_state.clone().unwrap();
+        let recurrent = layer.recurrent_state.clone().unwrap();
+        layer.clear_cache();
+        assert_tensor_exact(&observed, &layer.forward(&input).unwrap());
+        assert_tensor_exact(&conv, layer.conv_state.as_ref().unwrap());
+        assert_tensor_exact(&recurrent, layer.recurrent_state.as_ref().unwrap());
+    }
 }
 
 #[test]
@@ -112,7 +261,7 @@ fn native_prefill_retains_real_operand_bf16_qk_boundary() {
         .unwrap()
         .reshape((1, tokens, 384))
         .unwrap();
-    let (output, state) = crate::components::cuda::mixed_prefill_cuda(
+    let (output, state) = cuda::mixed_prefill_cuda(
         &mixed,
         &values["g"].exp().unwrap(),
         &values["beta"].to_dtype(DType::BF16).unwrap(),
@@ -120,6 +269,7 @@ fn native_prefill_retains_real_operand_bf16_qk_boundary() {
         1,
         1,
         true,
+        crate::GdnPrefillWarps::One,
     )
     .unwrap();
     super::super::golden::assert_close(
@@ -136,7 +286,7 @@ fn native_prefill_retains_real_operand_bf16_qk_boundary() {
         2e-4,
         "real-operand MoE prefill state",
     );
-    let (without_rounding, _) = crate::components::cuda::mixed_prefill_cuda(
+    let (without_rounding, _) = cuda::mixed_prefill_cuda(
         &mixed,
         &values["g"].exp().unwrap(),
         &values["beta"].to_dtype(DType::BF16).unwrap(),
@@ -144,6 +294,7 @@ fn native_prefill_retains_real_operand_bf16_qk_boundary() {
         1,
         1,
         false,
+        crate::GdnPrefillWarps::One,
     )
     .unwrap();
     assert!(

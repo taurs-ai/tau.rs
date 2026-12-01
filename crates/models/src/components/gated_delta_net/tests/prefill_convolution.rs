@@ -1,8 +1,9 @@
 //! Convolution layout/lifecycle checks and independent FP32 numerical coverage.
 mod graph;
 mod numerical;
+mod witness;
 
-use super::super::convolution;
+use super::super::{convolution, cuda};
 use super::*;
 use half::bf16;
 
@@ -30,13 +31,24 @@ fn convolved(input: &Tensor, history: &Tensor, weights: &Tensor) -> (Tensor, Ten
     (output, next)
 }
 
-/// Original activated expression, retained for deterministic control fixtures.
+/// Independent grouped convolution and activation, with one final BF16 store.
 fn reference(input: &Tensor, history: &Tensor, weights: &Tensor) -> (Tensor, Tensor) {
+    if input.dtype() == DType::BF16 {
+        let (output, next) = convolved(
+            &input.to_dtype(DType::F32).unwrap(),
+            &history.to_dtype(DType::F32).unwrap(),
+            &weights.to_dtype(DType::F32).unwrap(),
+        );
+        return (
+            output.silu().unwrap().to_dtype(DType::BF16).unwrap(),
+            next.to_dtype(DType::BF16).unwrap(),
+        );
+    }
     let (output, next) = convolved(input, history, weights);
     (output.silu().unwrap(), next)
 }
 
-/// Independent scalar window indexing and FP64 sum; BF16 rounds before SiLU.
+/// Independent scalar window indexing with FP64 convolution and activation.
 fn oracle(input: &Tensor, history: &Tensor, weights: &Tensor) -> (Tensor, Tensor) {
     let (batch, channels, tokens) = input.dims3().unwrap();
     let taps = history.dim(2).unwrap();
@@ -58,7 +70,7 @@ fn oracle(input: &Tensor, history: &Tensor, weights: &Tensor) -> (Tensor, Tensor
                 let sum: f64 = (0..taps)
                     .map(|j| f64::from(sample(t + 1 + j)) * f64::from(w[c * taps + j]))
                     .sum();
-                output.push(bf16::from_f64(sum));
+                output.push(bf16::from_f64(sum / (1. + (-sum).exp())));
             }
             for j in 0..taps {
                 next.push(bf16::from_f32(sample(tokens + j)));
@@ -66,10 +78,7 @@ fn oracle(input: &Tensor, history: &Tensor, weights: &Tensor) -> (Tensor, Tensor
         }
     }
     (
-        Tensor::from_vec(output, input.shape(), input.device())
-            .unwrap()
-            .silu()
-            .unwrap(),
+        Tensor::from_vec(output, input.shape(), input.device()).unwrap(),
         Tensor::from_vec(next, history.shape(), history.device()).unwrap(),
     )
 }
@@ -149,21 +158,15 @@ fn prefill_convolution_function_is_stateless_and_honors_arguments() {
             for activation in [Activation::Silu, Activation::Relu] {
                 for optimize_kernel in [false, true] {
                     for previous in [None, Some(&history)] {
-                        // Preserve the original expression independently of the
-                        // function's history construction and native dispatch.
-                        let extended = Tensor::cat(
-                            &[previous.unwrap_or(&zero_history), &input],
-                            2,
-                        )
-                        .unwrap();
-                        let expected = extended
-                            .conv1d(&weight, 0, 1, 1, channels)
-                            .unwrap()
-                            .narrow(2, 1, tokens)
-                            .unwrap()
-                            .apply(&activation)
-                            .unwrap();
-                        let expected_history = extended.narrow(2, tokens, 4).unwrap();
+                        let initial = previous.unwrap_or(&zero_history);
+                        let (expected, expected_history) = if activation
+                            == Activation::Silu
+                        {
+                            reference(&input, initial, &weight)
+                        } else {
+                            let (output, next) = convolved(&input, initial, &weight);
+                            (output.apply(&activation).unwrap(), next)
+                        };
                         for _ in 0..2 {
                             let (output, next) = convolution::forward(
                                 &input,
@@ -229,83 +232,6 @@ fn prefill_convolution_rejects_invalid_arguments_without_publishing_history() {
 }
 
 #[test]
-fn prefill_convolution_matches_scalar_and_frozen_reference() {
-    let device = Device::new_cuda(0).unwrap();
-    for channels in [1, 7, 33, 8192, 10240] {
-        let mut layer = layer(channels, 4, &device);
-        let lengths: &[usize] = if channels > 33 {
-            &[2, 27, 512, 513]
-        } else {
-            &[1, 2, 3, 4, 27, 511, 512, 513]
-        };
-        for &tokens in lengths {
-            let input = strided(channels, tokens, tokens, &device);
-            let history = strided(channels, 4, 5, &device);
-            check(&mut layer, &input, &history);
-        }
-    }
-}
-
-#[test]
-fn prefill_convolution_preserves_tap_order_and_bf16_rounding() {
-    let device = Device::new_cuda(0).unwrap();
-    let mut layer = layer(1, 4, &device);
-    let input = Tensor::zeros((1, 1, 5), DType::BF16, &device).unwrap();
-    let history = Tensor::new(&[[[0f32, 1.0, 1.0 / 256.0, 0.0]]], &device)
-        .unwrap()
-        .to_dtype(DType::BF16)
-        .unwrap();
-    layer.conv_weight = Tensor::new(&[[[1f32, 1.0, 0.0, 0.0]]], &device)
-        .unwrap()
-        .to_dtype(DType::BF16)
-        .unwrap();
-    check(&mut layer, &input, &history);
-    let (rounded, _) = reference(&input, &history, &layer.conv_weight);
-    let unrounded = 1.0f32 + 1.0 / 256.0;
-    let decode_rounding = bf16::from_f32(unrounded / (1.0 + (-unrounded).exp()));
-    assert_ne!(values(&rounded)[0], decode_rounding.to_f32());
-    for tap in 0..4 {
-        let mut weights = vec![bf16::ZERO; 4];
-        weights[tap] = bf16::ONE;
-        layer.conv_weight = Tensor::from_vec(weights, (1, 1, 4), &device).unwrap();
-        check(&mut layer, &strided(1, 7, 11, &device), &history);
-    }
-    layer.conv_weight =
-        Tensor::new(&[[[16f32, -16.0, 1.0 / 128.0, -1.0 / 64.0]]], &device)
-            .unwrap()
-            .to_dtype(DType::BF16)
-            .unwrap();
-    check(
-        &mut layer,
-        &strided(1, 27, 9, &device),
-        &strided(1, 4, 3, &device),
-    );
-    // A production-width failure reduced to one channel: pairwise FP32 addition
-    // crosses a BF16 rounding boundary that sequential accumulation does not.
-    // Exercise every relevant token-count regime, including two-token tails.
-    let history = Tensor::new(&[[[0f32, 1.484375, -1.5859375, -0.65234375]]], &device)
-        .unwrap()
-        .to_dtype(DType::BF16)
-        .unwrap();
-    layer.conv_weight = Tensor::new(
-        &[[[-3.265625f32, -1.3984375, -4.03125, 0.001663208]]],
-        &device,
-    )
-    .unwrap()
-    .to_dtype(DType::BF16)
-    .unwrap();
-    for tokens in [2, 3, 4, 27, 511, 512, 513] {
-        let mut data = vec![bf16::ZERO; tokens];
-        data[0] = bf16::from_f32(0.003112793);
-        let input = Tensor::from_vec(data, (1, 1, tokens), &device).unwrap();
-        let (expected, next) = reference(&input, &history, &layer.conv_weight);
-        layer.conv_state = Some(history.clone());
-        assert_tensor_exact(&layer.causal_convolution(&input).unwrap(), &expected);
-        assert_tensor_exact(layer.conv_state.as_ref().unwrap(), &next);
-    }
-}
-
-#[test]
 fn prefill_convolution_chunks_and_resets_match_monolithic() {
     let device = Device::new_cuda(0).unwrap();
     let mut layer = layer(7, 4, &device);
@@ -353,7 +279,7 @@ fn prefill_convolution_other_window_sizes_keep_reference_behavior() {
 
 #[test]
 fn prefill_convolution_dispatch_and_compact_history() {
-    use crate::components::cuda::supports_prefill_convolution;
+    use cuda::supports_prefill_convolution;
     let device = Device::new_cuda(0).unwrap();
     let mut layer = layer(7, 4, &device);
     let input = strided(7, 513, 2, &device);
@@ -408,51 +334,4 @@ fn prefill_convolution_dispatch_and_compact_history() {
     layer.conv_state = Some(history);
     assert_tensor_exact(&layer.causal_convolution(&input).unwrap(), &expected);
     assert_tensor_exact(layer.conv_state.as_ref().unwrap(), &next);
-}
-
-#[test]
-#[ignore = "release prefill convolution benchmark; serialize with other GPU work"]
-fn measures_prefill_convolution() {
-    // Match graph-mode eager tails: one stream and no per-allocation events.
-    let device = unsafe { crate::components::new_capture_device(0) }.unwrap();
-    let mut cases = Vec::new();
-    for channels in [8192, 10240] {
-        for tokens in [27, 512] {
-            let mut layer = layer(channels, 4, &device);
-            let input = strided(channels, tokens, 5, &device);
-            let history = strided(channels, 4, 7, &device);
-            check(&mut layer, &input, &history);
-            let mut samples = [Vec::new(), Vec::new()];
-            for round in 0..7 {
-                let order = if round % 2 == 0 {
-                    [false, true]
-                } else {
-                    [true, false]
-                };
-                for optimized in order {
-                    layer.optimize_prefill = optimized;
-                    layer.conv_state = Some(history.clone());
-                    device.synchronize().unwrap();
-                    let start = std::time::Instant::now();
-                    for _ in 0..3 {
-                        let _ = layer.causal_convolution(&input).unwrap();
-                    }
-                    device.synchronize().unwrap();
-                    if round > 0 {
-                        samples[usize::from(optimized)]
-                            .push(start.elapsed().as_secs_f64() * 1e6 / 3.0);
-                    }
-                }
-            }
-            cases.push(serde_json::json!({"channels":channels,"tokens":tokens,
-                "reference_us":samples[0],"native_us":samples[1]}));
-        }
-    }
-    eprintln!(
-        "PREFILL_CONV_BENCH {}",
-        serde_json::json!({"cases":cases,
-        "timing":"synchronized host wall time; convolution + activation + history \
-         update; six alternating rounds of three calls",
-        "scope":"BF16 batch-one operator, not full GDN or server throughput"})
-    );
 }

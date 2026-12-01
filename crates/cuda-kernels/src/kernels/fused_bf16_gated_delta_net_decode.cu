@@ -55,7 +55,7 @@ __global__ void update_causal_convolution(
     __nv_bfloat16* conv_state,
     __nv_bfloat16* convolved_qkv,
     int conv_width,
-    int conv_kernel_size) {
+    int conv_kernel_size, int reference_products) {
     const int channel =
         static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
     if (channel >= conv_width) {
@@ -70,26 +70,47 @@ __global__ void update_causal_convolution(
     for (int tap = 0; tap < conv_kernel_size - 1; ++tap) {
         const __nv_bfloat16 shifted = channel_state[tap + 1];
         channel_state[tap] = shifted;
-        convolved += __bfloat162float(shifted) *
-                     __bfloat162float(channel_weight[tap]);
+        if (reference_products) {
+            const float product = __fmul_rn(__bfloat162float(shifted),
+                                            __bfloat162float(channel_weight[tap]));
+            convolved = __fadd_rn(convolved,
+                __bfloat162float(__float2bfloat16_rn(product)));
+        } else {
+            convolved += __bfloat162float(shifted) *
+                         __bfloat162float(channel_weight[tap]);
+        }
     }
     const __nv_bfloat16 current = qkvz[channel];
     channel_state[conv_kernel_size - 1] = current;
-    convolved += __bfloat162float(current) *
-                 __bfloat162float(channel_weight[conv_kernel_size - 1]);
+    if (reference_products) {
+        const float product = __fmul_rn(__bfloat162float(current),
+            __bfloat162float(channel_weight[conv_kernel_size - 1]));
+        convolved = __fadd_rn(convolved,
+            __bfloat162float(__float2bfloat16_rn(product)));
+    } else {
+        convolved += __bfloat162float(current) *
+                     __bfloat162float(channel_weight[conv_kernel_size - 1]);
+    }
     convolved_qkv[channel] = __float2bfloat16(silu(convolved));
 }
 
 // Updates one value head's recurrent matrix and fuses the output's gated RMSNorm.
 // Shared memory holds normalized Q/K vectors, per-value deltas and rounded output,
 // while the persistent matrix remains in global FP32 storage.
+// BF16 gains promote at the scalar read; existing FP32 gains keep their exact
+// bytes and arithmetic. No expanded gain vector is retained by the decode core.
+__device__ __forceinline__ float gain(const void* weight, int column, int bf16) {
+    return bf16 ? __bfloat162float(static_cast<const __nv_bfloat16*>(weight)[column])
+                : static_cast<const float*>(weight)[column];
+}
+
 __global__ void recurrent_update_and_gated_rms_norm(
     const __nv_bfloat16* qkvz,
     const __nv_bfloat16* ba,
     const __nv_bfloat16* convolved_qkv,
     const __nv_bfloat16* dt_bias,
     const float* negative_a,
-    const float* norm_weight,
+    const void* norm_weight,
     float* recurrent_state,
     __nv_bfloat16* output,
     int conv_width,
@@ -97,7 +118,7 @@ __global__ void recurrent_update_and_gated_rms_norm(
     int num_value_heads,
     int key_head_dim,
     int value_head_dim,
-    float epsilon) {
+    float epsilon, int norm_bf16) {
     extern __shared__ float shared_values[];
     float* query = shared_values;
     float* key = query + key_head_dim;
@@ -189,7 +210,7 @@ __global__ void recurrent_update_and_gated_rms_norm(
     for (int column = thread; column < value_head_dim; column += kBlockSize) {
         const float gate = __bfloat162float(qkvz[gate_offset + column]);
         const float normalized = rounded_output[column] * inverse_rms *
-            norm_weight[column] * silu(gate);
+            gain(norm_weight, column, norm_bf16) * silu(gate);
         output[value_head * value_head_dim + column] =
             __float2bfloat16(normalized);
     }
@@ -303,7 +324,8 @@ __global__ void tiled_recurrent_update_128(
     if constexpr(Reference) {
         prediction = tree_sum_128(products);
     }
-    const float value = __bfloat162float(convolved_qkv[2 * key_width + head * 128 + column]);
+    const float value = __bfloat162float(
+        convolved_qkv[2 * key_width + head * 128 + column]);
     const float delta = (value - prediction) * beta;
     float result = 0.0f;
     #pragma unroll
@@ -329,16 +351,17 @@ __global__ void tiled_recurrent_update_128(
 __global__ void gated_rms_norm_128(
     const __nv_bfloat16* qkvz,
     const __nv_bfloat16* rounded_output,
-    const float* norm_weight,
+    const void* norm_weight,
     __nv_bfloat16* output,
     int conv_width,
-    float epsilon) {
+    float epsilon, int norm_bf16) {
     const int lane = static_cast<int>(threadIdx.x);
     const int head = static_cast<int>(blockIdx.x);
     float values[4];
     #pragma unroll
     for (int group = 0; group < 4; ++group) {
-        values[group] = __bfloat162float(rounded_output[head * 128 + group * 32 + lane]);
+        values[group] = __bfloat162float(
+            rounded_output[head * 128 + group * 32 + lane]);
     }
     const float inverse_rms = rsqrtf(square_sum_128(values) / 128.0f + epsilon);
     #pragma unroll
@@ -346,7 +369,8 @@ __global__ void gated_rms_norm_128(
         const int column = group * 32 + lane;
         const float gate = __bfloat162float(qkvz[conv_width + head * 128 + column]);
         output[head * 128 + column] = __float2bfloat16(
-            values[group] * inverse_rms * norm_weight[column] * silu(gate));
+            values[group] * inverse_rms * gain(norm_weight, column, norm_bf16)
+            * silu(gate));
     }
 }
 
@@ -361,7 +385,7 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
     const void* conv_weight,
     const void* dt_bias,
     const void* negative_a,
-    const float* norm_weight,
+    const void* norm_weight,
     void* conv_state,
     void* recurrent_state,
     void* convolved_qkv,
@@ -374,6 +398,8 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
     int key_head_dim,
     int value_head_dim,
     float epsilon,
+    int norm_bf16,
+    int reference_products,
     int reference_reduction,
     void* stream) {
     if (qkvz == nullptr || ba == nullptr || conv_weight == nullptr ||
@@ -401,7 +427,7 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
         static_cast<__nv_bfloat16*>(conv_state),
         static_cast<__nv_bfloat16*>(convolved_qkv),
         conv_width,
-        conv_kernel_size);
+        conv_kernel_size, reference_products);
     cudaError_t status = cudaPeekAtLastError();
     if (status != cudaSuccess) {
         return static_cast<int>(status);
@@ -409,7 +435,8 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
 
     if (tiled) {
         if(reference_reduction) {
-        tiled_recurrent_update_128<true><<<dim3(4, num_value_heads), 32, 0, cuda_stream>>>(
+        tiled_recurrent_update_128<true><<<
+            dim3(4, num_value_heads), 32, 0, cuda_stream>>>(
             static_cast<const __nv_bfloat16*>(ba),
             static_cast<const __nv_bfloat16*>(convolved_qkv),
             static_cast<const __nv_bfloat16*>(dt_bias),
@@ -418,7 +445,8 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
             static_cast<__nv_bfloat16*>(recurrence_output),
             num_key_heads, num_value_heads, key_head_dim);
         } else {
-        tiled_recurrent_update_128<false><<<dim3(4, num_value_heads), 32, 0, cuda_stream>>>(
+        tiled_recurrent_update_128<false><<<
+            dim3(4, num_value_heads), 32, 0, cuda_stream>>>(
             static_cast<const __nv_bfloat16*>(ba),
             static_cast<const __nv_bfloat16*>(convolved_qkv),
             static_cast<const __nv_bfloat16*>(dt_bias),
@@ -434,7 +462,7 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
         gated_rms_norm_128<<<num_value_heads, 32, 0, cuda_stream>>>(
             static_cast<const __nv_bfloat16*>(qkvz),
             static_cast<const __nv_bfloat16*>(recurrence_output), norm_weight,
-            static_cast<__nv_bfloat16*>(output), conv_width, epsilon);
+            static_cast<__nv_bfloat16*>(output), conv_width, epsilon, norm_bf16);
         return static_cast<int>(cudaPeekAtLastError());
     }
 
@@ -455,7 +483,7 @@ extern "C" int tau_launch_fused_bf16_gated_delta_net_decode(
         num_value_heads,
         key_head_dim,
         value_head_dim,
-        epsilon);
+        epsilon, norm_bf16);
     status = cudaPeekAtLastError();
     return static_cast<int>(status);
 }

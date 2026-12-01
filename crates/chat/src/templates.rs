@@ -33,9 +33,12 @@ impl CheckpointChatTemplate {
         let (catalog, tokens) = source::load(root, selection)?;
         let (environment, structured_content) = if let Some(catalog) = catalog {
             let selected = catalog.select(selection.name())?;
-            let structured = jinja::structured_content(&selected.source)
+            let source = jinja::normalize_generation_blocks(&selected.source)
                 .map_err(|e| template_error(format!("{}: {e}", selected.origin)))?;
-            let environment = jinja::compile(selected.source.clone())
+            let structured = jinja::structured_content(&source)
+                .map_err(|e| template_error(format!("{}: {e}", selected.origin)))?;
+            let digest = Sha256::digest(source.as_bytes());
+            let environment = jinja::compile(source)
                 .map_err(|e| template_error(format!("{}: {e}", selected.origin)))?;
             eprintln!(
                 "tau-chat template: convention={}, policy={}, available={:?}, \
@@ -51,7 +54,7 @@ impl CheckpointChatTemplate {
                 selection.name(),
                 selected.name,
                 selected.origin,
-                Sha256::digest(selected.source.as_bytes()),
+                digest,
             );
             (Some(environment), structured)
         } else {
@@ -77,7 +80,10 @@ impl CheckpointChatTemplate {
         // Missing chat metadata is allowed for raw inference, but chat needs an
         // explicit format. Report the problem instead of guessing a template.
         let environment = self.environment.as_ref().ok_or_else(|| {
-            error("no checkpoint chat template; supply --chat-template PATH".to_owned())
+            error(
+                "no checkpoint chat template; supply --chat-template-file PATH"
+                    .to_owned(),
+            )
         })?;
         if messages.is_empty() {
             return Err(error("messages must not be empty".to_owned()));

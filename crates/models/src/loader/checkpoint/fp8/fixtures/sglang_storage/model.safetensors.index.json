@@ -1,0 +1,9 @@
+{
+  "weight_map": {
+    "model.language_model.layers.0.mlp.experts.gate_up_proj": "weights.safetensors",
+    "model.language_model.layers.0.mlp.experts.gate_up_proj_scale_inv": "scales.safetensors",
+    "model.language_model.layers.0.mlp.gate_proj.weight": "weights.safetensors",
+    "model.language_model.layers.0.mlp.gate_proj.weight_scale_inv": "scales.safetensors",
+    "model.language_model.norm.weight": "weights.safetensors"
+  }
+}

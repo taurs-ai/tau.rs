@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn graph_policy_allows_eager_cpu_without_initializing_cuda() {
+fn graph_policy_rejects_capture_on_cpu_before_model_loading() {
     let error = |mode| {
         load_model_engine_with_runtime_options(
             "/absent/model",
@@ -15,20 +15,17 @@ fn graph_policy_allows_eager_cpu_without_initializing_cuda() {
         .unwrap()
         .to_string()
     };
-    let reference = error(crate::CudaGraphMode::None);
+    assert!(
+        error(crate::CudaGraphMode::None).contains("model path is not a directory")
+    );
     for mode in [crate::CudaGraphMode::Layer, crate::CudaGraphMode::Full] {
-        assert_eq!(
-            error(mode),
-            reference,
-            "CPU should reach ordinary model validation"
-        );
+        assert!(error(mode).contains("requires CUDA"));
     }
 }
 
-/// Unsupported graph families reach ordinary loader validation without changing
-/// the caller device policy.
+/// Rejects unsupported graph families without changing the caller device policy.
 #[test]
-fn graph_policy_retains_eager_paths_for_unsupported_families() {
+fn graph_policy_rejects_unsupported_families() {
     let device = Device::new_cuda(0).expect("graph factory test requires CUDA GPU 0");
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -40,10 +37,8 @@ fn graph_policy_retains_eager_paths_for_unsupported_families() {
     ));
     fs::create_dir(&root).unwrap();
     for (architecture, model_type) in [
-        ("Qwen2ForCausalLM", "qwen2"),
         ("Qwen3ForCausalLM", "qwen3"),
         ("Qwen3_5MoeForCausalLM", "qwen3_5_moe_text"),
-        ("Qwen3_5MoeForConditionalGeneration", "qwen3_5_moe"),
         ("Qwen3_5ForConditionalGeneration", "qwen3_5_moe"),
     ] {
         fs::write(
@@ -71,14 +66,52 @@ fn graph_policy_retains_eager_paths_for_unsupported_families() {
                     .expect("incomplete fixture must fail ordinary loader validation")
                     .to_string()
                 };
-                let reference = error(crate::CudaGraphMode::None);
+                assert!(!error(crate::CudaGraphMode::None).contains("--cuda-graph"));
                 for mode in [crate::CudaGraphMode::Layer, crate::CudaGraphMode::Full] {
-                    assert_eq!(error(mode), reference);
+                    assert!(error(mode).contains("is unavailable"));
                 }
             }
         }
     }
     assert!(device.as_cuda_device().unwrap().is_event_tracking());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn bf16_gdn_startup_validates_chunk_policy_before_weights_or_graphs() {
+    let device = Device::new_cuda(0).expect("graph factory test requires CUDA GPU 0");
+    let root = std::env::temp_dir()
+        .join(format!("tau-engine-gdn-limit-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("config.json"), r#"{"architectures":["Qwen3_5MoeForConditionalGeneration"],"model_type":"qwen3_5_moe","torch_dtype":"bfloat16","text_config":{"layer_types":["linear_attention"]}}"#).unwrap();
+    for mode in [
+        crate::CudaGraphMode::None,
+        crate::CudaGraphMode::Layer,
+        crate::CudaGraphMode::Full,
+    ] {
+        for size in [None, Some(257), Some(2048)] {
+            let mut options = EngineOptions::new()
+                .with_cuda_graph(mode)
+                .with_native_gdn_prefill(true);
+            if let Some(size) = size {
+                options = options.with_prefill_chunk_size(size);
+            }
+            let error = load_model_engine_with_runtime_options(
+                &root,
+                device.clone(),
+                ModelDType::BF16,
+                options,
+            )
+            .err()
+            .unwrap();
+            assert!(
+                error.to_string().contains(
+                    "Tau's native chunked gdn accepts prefill chunk size up to 256"
+                ),
+                "{error}"
+            );
+        }
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -100,26 +133,50 @@ fn zero_prefill_chunk_size_is_rejected_before_loading() {
 }
 
 #[test]
-fn inactive_nondefault_attention_geometry_is_rejected_before_loading() {
-    let error = load_model_engine_with_runtime_options(
-        "/absent",
-        Device::Cpu,
-        ModelDType::F32,
-        EngineOptions::new()
-            .with_attention_block_size(crate::AttentionBlockSize::Tokens128),
-    )
-    .err()
-    .unwrap();
-    assert!(
-        error
-            .to_string()
-            .contains("non-default attention block size requires")
-    );
+fn explicit_bf16_attention_geometry_including_default_requires_prepared_decode() {
+    for tile in [
+        crate::AttentionBlockSize::Tokens64,
+        crate::AttentionBlockSize::Tokens128,
+    ] {
+        let error = load_model_engine_with_runtime_options(
+            "/absent",
+            Device::Cpu,
+            ModelDType::F32,
+            EngineOptions::new().with_attention_block_size(tile),
+        )
+        .err()
+        .unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("explicit attention block size requires")
+        );
+    }
 }
 
-/// Rejects model metadata that does not identify a supported architecture.
+/// Shared FP8 token tiles, including explicit 64, must fail preflight rather than
+/// accessing a checkpoint on an unsupported device. BF16 keeps its existing gate.
 #[test]
-fn rejects_unsupported_model_family() {
+fn shared_fp8_attention_geometry_is_rejected_before_cpu_loading() {
+    for size in [
+        crate::AttentionBlockSize::Tokens64,
+        crate::AttentionBlockSize::Tokens256,
+    ] {
+        let error = load_model_engine_with_runtime_options(
+            "/absent",
+            Device::Cpu,
+            ModelDType::FP8,
+            EngineOptions::new().with_attention_block_size(size),
+        )
+        .err()
+        .unwrap();
+        assert!(error.to_string().contains("FP8 attention tile override"));
+    }
+}
+
+/// Qwen2 checkpoints are rejected before reading model weights or tokenizers.
+#[test]
+fn rejects_retired_qwen2_model_family() {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -132,8 +189,8 @@ fn rejects_unsupported_model_family() {
     fs::write(
         root.join("config.json"),
         r#"{
-            "architectures": ["ImaginaryForCausalLM"],
-            "model_type": "imaginary"
+            "architectures": ["Qwen2ForCausalLM"],
+            "model_type": "qwen2"
         }"#,
     )
     .unwrap();
@@ -143,11 +200,11 @@ fn rejects_unsupported_model_family() {
 
     match result {
         Ok(_) => panic!("unsupported model family unexpectedly loaded"),
-        Err(error) => assert!(
-            error
-                .to_string()
-                .contains("unsupported model architecture/type")
-        ),
+        Err(error) => {
+            assert!(error.to_string().contains(
+                "unsupported model architecture/type: Qwen2ForCausalLM/qwen2"
+            ))
+        }
     }
 }
 
@@ -166,8 +223,8 @@ fn rejects_bf16_for_a_model_that_does_not_declare_it() {
     fs::write(
         root.join("config.json"),
         r#"{
-            "architectures": ["Qwen2ForCausalLM"],
-            "model_type": "qwen2",
+            "architectures": ["Qwen3ForCausalLM"],
+            "model_type": "qwen3",
             "torch_dtype": "float32"
         }"#,
     )

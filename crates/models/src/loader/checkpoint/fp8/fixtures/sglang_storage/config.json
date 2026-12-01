@@ -1,0 +1,22 @@
+{
+  "architectures": [
+    "Qwen3_5MoeForConditionalGeneration"
+  ],
+  "model_type": "qwen3_5_moe",
+  "text_config": {
+    "dtype": "bfloat16",
+    "vocab_size": 64
+  },
+  "quantization_config": {
+    "quant_method": "fp8",
+    "fmt": "e4m3",
+    "activation_scheme": "dynamic",
+    "weight_block_size": [
+      128,
+      128
+    ],
+    "modules_to_not_convert": [
+      "model.language_model.norm"
+    ]
+  }
+}

@@ -4,10 +4,10 @@ mod graph;
 mod lifecycle;
 mod support;
 use support::*;
-mod prefill_bench;
 mod prefill_convolution;
 mod prefill_recurrence;
 mod prefill_reference;
+mod prepared_prefill;
 
 use super::*;
 use candle::Device;

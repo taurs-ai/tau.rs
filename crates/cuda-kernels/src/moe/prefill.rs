@@ -70,8 +70,8 @@ pub unsafe fn launch_moe_prefill_dispatch(
 /// # Safety
 /// Input is BF16 [T,H], logits BF16 [T,256], gate_up BF16 [256,2I,H], down
 /// BF16 [256,H,I]. Routes/metadata match dispatch's contract. Gate/up scratch is
-/// BF16 [capacity,2I], activation [capacity,I], contributions [T*8,H], output
-/// [T,H]. Receipts is null in production or a disjoint writable ten-i32 test
+/// BF16 [capacity,2I], activation BF16 [capacity,I], weighted contributions
+/// FP32 [T*8,H], and output BF16 [T,H]. Receipts is null in production or a disjoint writable ten-i32 test
 /// allocation stamped by the two executed projection kernels. Config is read
 /// on the host during submission; kernels receive its compiled specialization.
 /// Every pointer is disjoint, typed as stated, retained and stream ordered.
@@ -88,7 +88,7 @@ pub unsafe fn launch_moe_prefill(
     tiles: *mut i32,
     projected: *mut c_void,
     activated: *mut c_void,
-    contributions: *mut c_void,
+    contributions: *mut f32,
     output: *mut c_void,
     tokens: i32,
     hidden: i32,

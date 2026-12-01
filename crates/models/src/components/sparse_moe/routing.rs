@@ -4,9 +4,28 @@
 //! device logits directly and must never trigger a routing readback.
 
 use super::config::{RouterScoreFunction, SparseMoeConfig};
+use super::cuda::moe_routes_fp32;
 use candle::{DType, Module, Result as CandleResult, Tensor};
 use candle_nn::{Linear, VarBuilder, linear_b};
 
+/// Learned expert-scoring projection and immutable routing policy for one sparse
+/// MoE layer. It retains the gate weights/optional bias, expert count, top-k,
+/// score function and selected-weight normalization rule. native_softmax records
+/// configuration eligibility for the optimized 256-expert/top-8 softmax policy;
+/// individual paths still check device, dtype and layout before using it.
+///
+/// SparseMoeBlock constructs this from the checkpoint's gate subtree and uses it
+/// during both prefill and decode, with BF16 or FP8 expert execution. logits
+/// computes current expert scores; prepare_prefill and prepare_decode_program
+/// register the same projection into retained program slots. Their supports_*
+/// methods let callers establish eligibility before preparing or executing work.
+///
+/// Native expert runners consume device logits and select/weight experts on the
+/// GPU. The portable path calls reference_plan to turn scores into grouped token
+/// assignments, rank slots and FP32 contribution weights for ExpertBank. The
+/// shared expert is a separate branch and does not enter this top-k selection.
+/// Clones share parameter storage; token-specific choices are recomputed from
+/// each input rather than cached here or frozen into a captured graph.
 #[derive(Debug, Clone)]
 pub(super) struct Router {
     projection: Linear,
@@ -57,6 +76,33 @@ impl RoutingPlan {
 }
 
 impl Router {
+    /// Checks the native top-8/256-expert projection without reading scores.
+    pub(super) fn supports_prepared_prefill(&self, input: &Tensor) -> bool {
+        self.native_softmax
+            && self.projection.bias().is_none()
+            && self.projection.weight().dtype() == DType::BF16
+            && self.projection.weight().is_contiguous()
+            && input
+                .device()
+                .same_device(self.projection.weight().device())
+            && input.dims3().is_ok_and(|(b, t, h)| {
+                b == 1 && t > 1 && h == self.projection.weight().dims()[1]
+            })
+    }
+    /// Registers the ordinary BF16 router projection without routing readback.
+    pub(super) fn prepare_prefill(
+        &self,
+        program: &mut crate::components::PreparedProgram,
+        input: &Tensor,
+    ) -> CandleResult<Tensor> {
+        let (b, t, h) = input.dims3()?;
+        if b != 1 || self.projection.bias().is_some() {
+            candle::bail!("unsupported prepared prefill router")
+        }
+        program
+            .matmul(&input.reshape((t, h))?, &self.projection.weight().t()?)?
+            .reshape((1, t, self.expert_count))
+    }
     /// Loads the learned gate and records how many experts each token selects.
     /// The caller supplies the checkpoint's `gate` subtree. Its projection has
     /// one output per expert, so each expert has its own learned scoring vector.
@@ -95,7 +141,7 @@ impl Router {
     /// Records the same projection in the shared prepared linear implementation.
     pub(super) fn prepare_decode_program(
         &self,
-        program: &mut crate::components::DecodeProgram,
+        program: &mut crate::components::PreparedProgram,
         input: &Tensor,
     ) -> CandleResult<Tensor> {
         program.linear(input, &self.projection)
@@ -133,7 +179,7 @@ impl Router {
             logits.to_dtype(DType::F32)?
         };
         let scores = if native {
-            crate::components::cuda::moe_routes_fp32(&logits)?
+            moe_routes_fp32(&logits)?
         } else {
             match self.score_function {
                 RouterScoreFunction::Softmax => {
@@ -341,10 +387,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             "same-input router projection drift"
         );
-        let routes = crate::components::cuda::moe_routes_fp32(&scores)
-            .unwrap()
-            .to_vec2::<f32>()
-            .unwrap();
+        let routes = moe_routes_fp32(&scores).unwrap().to_vec2::<f32>().unwrap();
         let ids = tensors["ids"].to_vec2::<u32>().unwrap();
         for (actual, expected) in routes.iter().zip(ids) {
             assert_eq!(

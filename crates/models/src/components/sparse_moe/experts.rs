@@ -2,7 +2,7 @@
 
 use super::config::{SparseMoeConfig, SparseMoeWeightLayout};
 use super::routing::RoutingPlan;
-use crate::components::Mlp;
+use crate::components::{Linear, Mlp};
 use candle::{DType, Result as CandleResult, Tensor};
 use candle_nn::VarBuilder;
 
@@ -10,6 +10,9 @@ use candle_nn::VarBuilder;
 struct PackedExpertWeights {
     gate_up: Tensor,
     down: Tensor,
+    // BF16 banks retain only one empty optional pointer. Native FP8 keeps the
+    // paired scale owners here; individual expert views share their GPU bytes.
+    fp8_scales: Option<Box<[Tensor; 2]>>,
 }
 
 #[derive(Debug, Clone)]
@@ -21,38 +24,54 @@ pub(super) struct ExpertBank {
 impl ExpertBank {
     pub(super) fn load(
         cfg: &SparseMoeConfig,
-        optimize_kernel: bool,
+        options: crate::ModelLoadOptions,
         vb: VarBuilder,
     ) -> CandleResult<Self> {
         match cfg.weight_layout {
             SparseMoeWeightLayout::Individual => {
                 let mut experts = Vec::with_capacity(cfg.num_experts);
                 for expert in 0..cfg.num_experts {
-                    experts.push(Mlp::new(
-                        cfg.hidden_size,
-                        cfg.expert_intermediate_size,
-                        cfg.expert_activation,
-                        optimize_kernel,
-                        vb.pp(expert),
-                    )?);
+                    experts.push(
+                        Mlp::new(
+                            cfg.hidden_size,
+                            cfg.expert_intermediate_size,
+                            cfg.expert_activation,
+                            options,
+                            vb.pp(expert),
+                        )?
+                        .for_routed_expert(),
+                    );
                 }
                 Ok(Self {
                     experts,
                     packed: None,
                 })
             }
-            SparseMoeWeightLayout::Packed => {
-                Self::load_packed(cfg, optimize_kernel, vb)
-            }
+            SparseMoeWeightLayout::Packed => Self::load_packed(cfg, options, vb),
         }
     }
 
     fn load_packed(
         cfg: &SparseMoeConfig,
-        optimize_kernel: bool,
+        options: crate::ModelLoadOptions,
         vb: VarBuilder,
     ) -> CandleResult<Self> {
-        let gate_up = vb.get(
+        let optimize_kernel = options.optimize_kernel();
+        let gate_quantized =
+            options.fp8_weights() && vb.contains_tensor("gate_up_proj_scale_inv");
+        let down_quantized =
+            options.fp8_weights() && vb.contains_tensor("down_proj_scale_inv");
+        let gate_vb = if gate_quantized {
+            vb.to_dtype(DType::F8E4M3)
+        } else {
+            vb.clone()
+        };
+        let down_vb = if down_quantized {
+            vb.to_dtype(DType::F8E4M3)
+        } else {
+            vb.clone()
+        };
+        let gate_up = gate_vb.get(
             (
                 cfg.num_experts,
                 cfg.expert_intermediate_size * 2,
@@ -60,7 +79,7 @@ impl ExpertBank {
             ),
             "gate_up_proj",
         )?;
-        let down = vb.get(
+        let down = down_vb.get(
             (
                 cfg.num_experts,
                 cfg.hidden_size,
@@ -68,23 +87,67 @@ impl ExpertBank {
             ),
             "down_proj",
         )?;
+        let scale_vb = vb.to_dtype(DType::F32);
+        let gate_scales = if gate_quantized {
+            Some(scale_vb.get(
+                (
+                    cfg.num_experts,
+                    (cfg.expert_intermediate_size * 2).div_ceil(128),
+                    cfg.hidden_size.div_ceil(128),
+                ),
+                "gate_up_proj_scale_inv",
+            )?)
+        } else {
+            None
+        };
+        let down_scales = if down_quantized {
+            Some(scale_vb.get(
+                (
+                    cfg.num_experts,
+                    cfg.hidden_size.div_ceil(128),
+                    cfg.expert_intermediate_size.div_ceil(128),
+                ),
+                "down_proj_scale_inv",
+            )?)
+        } else {
+            None
+        };
         let mut experts = Vec::with_capacity(cfg.num_experts);
         for expert in 0..cfg.num_experts {
             // These are views into the original packed storage. Keeping both
             // forms lets reference MLPs and the GPU runner share weight bytes.
             let gate_up_view = gate_up.narrow(0, expert, 1)?.squeeze(0)?;
             let down_view = down.narrow(0, expert, 1)?.squeeze(0)?;
-            experts.push(Mlp::from_packed_weights(
-                gate_up_view,
-                down_view,
-                cfg.expert_intermediate_size,
-                cfg.expert_activation,
-                optimize_kernel,
-            )?);
+            let scales = |source: &Option<Tensor>| -> CandleResult<Option<Tensor>> {
+                source
+                    .as_ref()
+                    .map(|s| s.narrow(0, expert, 1)?.squeeze(0))
+                    .transpose()
+            };
+            experts.push(
+                Mlp::from_packed_projections(
+                    Linear::from_parts(gate_up_view, scales(&gate_scales)?, None)?
+                        .with_fp8_prefill_kernel(options.fp8_prefill_kernel())?
+                        .with_fp8_decode_kernel(options.fp8_decode_kernel())?,
+                    Linear::from_parts(down_view, scales(&down_scales)?, None)?
+                        .with_fp8_prefill_kernel(options.fp8_prefill_kernel())?
+                        .with_fp8_decode_kernel(options.fp8_decode_kernel())?,
+                    cfg.expert_intermediate_size,
+                    cfg.expert_activation,
+                    optimize_kernel,
+                )?
+                .for_routed_expert(),
+            );
         }
         Ok(Self {
             experts,
-            packed: Some(PackedExpertWeights { gate_up, down }),
+            packed: Some(PackedExpertWeights {
+                gate_up,
+                down,
+                fp8_scales: gate_scales
+                    .zip(down_scales)
+                    .map(|(gate, down)| Box::new([gate, down])),
+            }),
         })
     }
 
@@ -92,6 +155,22 @@ impl ExpertBank {
         self.packed
             .as_ref()
             .map(|weights| (&weights.gate_up, &weights.down))
+    }
+
+    /// Borrow the original encoded bank/scale allocations for grouped FP8.
+    /// Reference expert views and the new runner share these bytes; BF16 loading
+    /// retains its existing pair and never builds a second weight representation.
+    pub(super) fn packed_fp8_weights(&self) -> Option<[Tensor; 4]> {
+        let bank = self.packed.as_ref()?;
+        if bank.gate_up.dtype() != DType::F8E4M3 || bank.down.dtype() != DType::F8E4M3 {
+            return None;
+        }
+        Some([
+            bank.gate_up.clone(),
+            bank.down.clone(),
+            bank.fp8_scales.as_ref()?[0].clone(),
+            bank.fp8_scales.as_ref()?[1].clone(),
+        ])
     }
 
     pub(super) fn forward_reference(

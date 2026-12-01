@@ -10,7 +10,7 @@ fn compare(sampler: &mut GpuGreedy, logits: &Tensor) {
 
 /// Bit patterns cover subnormals and both signs of NaN independently of any
 /// floating-point random generator. Maxima crossing 1024-element blocks exercise
-/// the final reduction and last-ID tie policy, including partially filled blocks.
+/// the final reduction and lowest-ID tie policy, including partially filled blocks.
 #[test]
 fn cuda_greedy_matches_cpu_ordering_for_bf16_f32_and_offset_views() {
     let device = Device::new_cuda(0).unwrap();
@@ -117,27 +117,53 @@ fn cuda_greedy_reuses_storage_without_stale_ids_and_respects_private_streams() {
             assert_eq!(*address.get_or_insert(pointer), pointer);
         }
         let different = Tensor::new(&[[[1f32, 2., 2.]]], &device).unwrap();
-        assert_eq!(sampler.select(&different).unwrap(), Some(2));
+        assert_eq!(sampler.select(&different).unwrap(), Some(1));
         assert_eq!(sampler.workspace.as_ref().unwrap().vocabulary, 3);
     }
 }
 
 #[test]
-fn greedy_fallback_preserves_cpu_empty_and_unsupported_tensor_contracts() {
+fn greedy_ties_choose_the_lowest_token_id_across_blocks_and_signed_zeros() {
+    let device = Device::new_cuda(0).unwrap();
+    let mut sampler = GpuGreedy::default();
+    for (first, second) in [
+        (4., 4.),
+        (-0., 0.),
+        (0., -0.),
+        (f32::INFINITY, f32::INFINITY),
+    ] {
+        let mut values = vec![-8.; 1025];
+        values[7] = first;
+        values[1024] = second;
+        assert_eq!(next_token_from_values(&values).unwrap(), 7);
+        for dtype in [DType::F32, DType::BF16] {
+            let logits = Tensor::new(values.as_slice(), &device)
+                .unwrap()
+                .to_dtype(dtype)
+                .unwrap()
+                .reshape((1, 1, values.len()))
+                .unwrap();
+            assert_eq!(sampler.select(&logits).unwrap(), Some(7));
+        }
+    }
+}
+
+#[test]
+fn greedy_dispatch_rejects_invalid_cuda_logits() {
     let mut sampler = GpuGreedy::default();
     let cpu = Tensor::new(&[[[1f32, 2., 2.]]], &Device::Cpu).unwrap();
     assert_eq!(sampler.select(&cpu).unwrap(), None);
     assert!(sampler.workspace.is_none());
     let device = Device::new_cuda(0).unwrap();
     let empty = Tensor::zeros((1, 1, 0), DType::F32, &device).unwrap();
-    assert_eq!(sampler.select(&empty).unwrap(), None);
+    assert!(sampler.select(&empty).is_err());
     assert!(next_token_from_values(&logits_values(&empty).unwrap()).is_err());
     let unsupported = cpu
         .to_device(&device)
         .unwrap()
         .to_dtype(DType::F64)
         .unwrap();
-    assert_eq!(sampler.select(&unsupported).unwrap(), None);
+    assert!(sampler.select(&unsupported).is_err());
     let strided = Tensor::new(&[[1f32, 9.], [2., 9.], [3., 9.]], &device)
         .unwrap()
         .narrow(1, 0, 1)
@@ -147,7 +173,7 @@ fn greedy_fallback_preserves_cpu_empty_and_unsupported_tensor_contracts() {
         .unsqueeze(0)
         .unwrap();
     assert!(!strided.is_contiguous());
-    assert_eq!(sampler.select(&strided).unwrap(), None);
+    assert!(sampler.select(&strided).is_err());
     assert_eq!(
         next_token_from_values(&logits_values(&strided).unwrap()).unwrap(),
         2

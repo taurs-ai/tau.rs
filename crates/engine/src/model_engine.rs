@@ -22,6 +22,8 @@ use candle::Device;
 use std::path::{Path, PathBuf};
 use tau_metrics::InferenceMetrics;
 use tau_models::LoadedCausalModel;
+
+// We use Hugging Face's Tokenizer.
 use tokenizers::Tokenizer;
 
 const SAFETENSORS_BACKEND_NAME: &str = "safetensors";
@@ -55,12 +57,15 @@ where
         options: EngineOptions,
     ) -> Self {
         let LoadedCausalModel {
-            model,
+            mut model,
             tokenizer,
             generation_config,
             context_window,
             dtype,
         } = loaded;
+        // Observation is a startup policy, independent of graph scheduling.
+        // Default/metrics-only serving never maintains diagnostic graph counters.
+        model.set_graph_tracing(options.tracing());
         Self {
             model_id: model_id_from_path(&root),
             root,
@@ -149,7 +154,7 @@ where
         prompt: &str,
         max_new_tokens: usize,
     ) -> Result<ChatCompletion, InferenceError> {
-        if max_new_tokens == 0 {
+        if max_new_tokens == 0 && self.options.token_limits.is_none() {
             return Ok(ChatCompletion::new(
                 String::new(),
                 0,
@@ -158,6 +163,12 @@ where
             ));
         }
 
+        if let Some(reason) = self.unsupported_graph_reason() {
+            return Err(InferenceError::Backend(format!(
+                "--cuda-graph {} cannot run: {reason}",
+                self.options.cuda_graph(),
+            )));
+        }
         let mut metrics = crate::instrumentation::start_request(
             &self.model_id,
             self.dtype,
@@ -165,13 +176,14 @@ where
             self.options,
             &self.device,
             &self.generation_config.eos_token_ids,
-        );
+        )?;
         metrics.configure_prefill(self.options.prefill_chunk_size());
         metrics.configure_cuda_graph(
             tau_metrics::GraphPolicy::from(self.options.cuda_graph()),
-            self.graph_fallback_reason(),
+            None,
         );
         let tokenization = metrics.start_stage();
+        // Use Hugging Face's Tokenizer to tokenize the prompt (CPU-only).
         let encoding = match self.tokenizer.encode(prompt, false) {
             Ok(encoding) => encoding,
             Err(source) => {
@@ -191,18 +203,28 @@ where
             ));
         }
 
-        // Pure policy caps outputs before checked addition, preserving all context.
-        // The requested limit is already recorded; only the effective limit changes.
-        let max_new_tokens = match kv_budget::effective_output_limit(
-            prompt_tokens.len(),
-            max_new_tokens,
-            self.context_window,
-            self.options.kv_cache_budget,
-        ) {
+        // Serving validates the complete request before reservation or prefill.
+        let output_limit = if self.options.token_limits.is_some() {
+            kv_budget::validate_serving_request(
+                prompt_tokens.len(),
+                max_new_tokens,
+                self.context_window,
+                self.options.kv_cache_budget,
+            )
+        } else {
+            kv_budget::effective_output_limit(
+                prompt_tokens.len(),
+                max_new_tokens,
+                self.context_window,
+                self.options.kv_cache_budget,
+            )
+        };
+        let max_new_tokens = match output_limit {
             Ok(effective) => effective,
             Err(error) => {
                 match error {
-                    kv_budget::RequestLimitError::KvCapacityExceeded { .. } => {
+                    kv_budget::RequestLimitError::KvCapacityExceeded { .. }
+                    | kv_budget::RequestLimitError::KvReservationExceeded { .. } => {
                         metrics.log_failure("kv_cache_capacity_exceeded");
                     }
                     kv_budget::RequestLimitError::ContextOverflow { .. } => {
@@ -238,7 +260,9 @@ where
             }
         };
         metrics.record_stage(response_decoding, "response_decode");
-        metrics.log_success();
+        metrics.log_success().map_err(|error| {
+            InferenceError::Backend(format!("VRAM measurement failed: {error}"))
+        })?;
         let completion_tokens = generated_tokens.len();
         let finish_reason = if completion_tokens == max_new_tokens {
             ChatFinishReason::Length
@@ -269,20 +293,28 @@ where
                 config: &self.generation_config,
                 prefill_chunk_size: self.options.prefill_chunk_size(),
                 cuda_graph: self.options.cuda_graph(),
+                cache_token_limit: self
+                    .options
+                    .token_limits
+                    .is_some()
+                    .then_some(self.context_window),
             },
             metrics,
             &mut self.sampler,
         )
     }
 
-    fn graph_fallback_reason(&self) -> Option<&'static str> {
+    /// Explains a rejected graph policy before generation begins. Actual graph
+    /// scope comes from execution counters; supported BF16/FP8 must not acquire
+    /// a spurious dtype fallback merely because their bulk weights differ.
+    fn unsupported_graph_reason(&self) -> Option<&'static str> {
         if !self.options.cuda_graph().is_enabled() {
             None
         } else if !self.device.is_cuda() {
             Some("unsupported_device")
         } else if !self.options.optimize_kernel() {
             Some("optimized_kernels_disabled")
-        } else if self.dtype != ModelDType::BF16 {
+        } else if !matches!(self.dtype, ModelDType::BF16 | ModelDType::FP8) {
             Some("unsupported_dtype")
         } else if !self.model.cuda_graph_enabled() {
             Some("unsupported_model_family")

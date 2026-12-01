@@ -5,6 +5,7 @@
 //! the supported backend and combines the two outputs.
 
 mod config;
+mod cuda;
 mod experts;
 mod prepared;
 mod routing;
@@ -15,9 +16,10 @@ pub(crate) use config::{
     SparseMoeWeightLayout,
 };
 
-use super::cuda::{FusedMoeRunner, MoePrefillRunner};
-use candle::{Module, Result as CandleResult, Tensor};
+use candle::{DType, Module, Result as CandleResult, Tensor};
 use candle_nn::{Activation, VarBuilder};
+pub(crate) use cuda::FlashInferMoeRunner;
+use cuda::{Fp8MoeRunner, FusedMoeRunner, MoePrefillRunner};
 use experts::ExpertBank;
 use routing::Router;
 use shared_expert::SharedExpert;
@@ -48,12 +50,23 @@ pub(crate) struct SparseMoeBlock {
     shared_expert: Option<SharedExpert>,
     fused_moe_runner: Option<FusedMoeRunner>,
     prefill_runner: Option<MoePrefillRunner>,
+    flashinfer_runner: Option<FlashInferMoeRunner>,
+    flashinfer_prefill: bool,
+    // Box keeps this FP8 runner to one optional pointer in BF16 blocks;
+    // its weight handles and workspace locks live in their own allocation.
+    fp8_runner: Option<Box<Fp8MoeRunner>>,
     require_native_prefill: bool,
     // require using Tau's native MoE decode cuda kernels.
     require_native_decode: bool,
 }
 
 impl SparseMoeBlock {
+    fn flashinfer_prefill_runner(&self) -> Option<&FlashInferMoeRunner> {
+        self.flashinfer_runner
+            .as_ref()
+            .filter(|_| self.flashinfer_prefill)
+    }
+
     /// Apply an explicit startup tile selection before any prefill workspace is
     /// allocated. Unsupported models fail here instead of ignoring an override.
     pub(crate) fn with_prefill_config(
@@ -63,7 +76,8 @@ impl SparseMoeBlock {
         if let Some(config) = config {
             let Some(runner) = self.prefill_runner.as_mut() else {
                 candle::bail!(
-                    "explicit MoE prefill configuration requires the native CUDA/BF16 backend"
+                    "explicit MoE prefill configuration requires the native \
+                     CUDA/BF16 backend"
                 )
             };
             runner.configure(config);
@@ -88,7 +102,8 @@ impl SparseMoeBlock {
             (Some(runner), None) => runner.configure_decode_defaults()?,
             (None, Some(_)) => {
                 candle::bail!(
-                    "explicit MoE decode configuration requires the native CUDA/BF16 backend"
+                    "explicit MoE decode configuration requires the native \
+                     CUDA/BF16 backend"
                 )
             }
             (None, None) => {}
@@ -97,8 +112,7 @@ impl SparseMoeBlock {
     }
 
     /// Compose one layer's current token rows using an explicit phase. Prefill
-    /// uses device grouping when supported; decode keeps its one-token runner.
-    /// Unsupported prefill inputs retain the portable reference expert loop.
+    /// uses device grouping when selected; decode keeps its one-token runner.
     fn forward_phase(&self, xs: &Tensor, mode: Execution) -> CandleResult<Tensor> {
         let (batch_size, sequence_length, hidden_size) = xs.dims3()?;
         let flattened = xs.reshape(((), hidden_size))?;
@@ -114,25 +128,54 @@ impl SparseMoeBlock {
         let routed = match mode {
             Execution::Decode => self.forward_routed(&flattened, &logits)?,
             Execution::GroupedPrefill
+                if let Some(runner) = self.flashinfer_prefill_runner() =>
+            {
+                runner.forward_prefill(&flattened, &logits)?
+            }
+            Execution::GroupedPrefill
                 if self.prefill_runner.as_ref().is_some_and(|runner| {
                     runner.supports_input(&flattened, &logits)
                 }) =>
             {
                 PREFILL_BACKEND_LOGGED.call_once(|| {
                     let config = self.prefill_runner.as_ref().unwrap().config();
-                    eprintln!("tau-models sparse MoE prefill backend: grouped BF16/FP32 (device dispatch); gate_up={}; down={}", config.gate_up(), config.down());
+                    eprintln!(
+                        "tau-models sparse MoE prefill backend: grouped BF16/FP32 \
+                         (device dispatch); gate_up={}; down={}",
+                        config.gate_up(),
+                        config.down(),
+                    );
                 });
                 self.prefill_runner
                     .as_ref()
                     .unwrap()
                     .forward(&flattened, &logits)?
             }
+            Execution::GroupedPrefill
+                if self.fp8_runner.as_ref().is_some_and(|runner| {
+                    runner.supports(&flattened, &logits, false)
+                }) =>
+            {
+                self.fp8_runner
+                    .as_ref()
+                    .unwrap()
+                    .forward(&flattened, &logits, false)?
+            }
             _ => {
+                if matches!(mode, Execution::GroupedPrefill)
+                    && self
+                        .fp8_runner
+                        .as_ref()
+                        .is_some_and(|r| r.requires_native(false))
+                {
+                    candle::bail!("input cannot execute requested grouped FP8 prefill")
+                }
                 if self.require_native_prefill
                     && matches!(mode, Execution::GroupedPrefill)
                 {
                     candle::bail!(
-                        "input cannot execute the requested native MoE prefill configuration"
+                        "input cannot execute the requested native MoE \
+                         prefill configuration"
                     )
                 }
                 let plan = self.router.reference_plan(&logits)?;
@@ -152,20 +195,51 @@ impl SparseMoeBlock {
 
     pub(crate) fn new(
         cfg: &SparseMoeConfig,
-        optimize_kernel: bool,
+        options: crate::ModelLoadOptions,
         vb: VarBuilder,
     ) -> CandleResult<Self> {
         if let Err(message) = cfg.validate() {
             candle::bail!("{message}")
         }
+        let optimize_kernel = options.optimize_kernel();
+        let optimized_bf16 = optimize_kernel
+            && vb.device().is_cuda()
+            && vb.dtype() == DType::BF16
+            && !options.fp8_weights();
+        let flashinfer_prefill = optimized_bf16 && !options.native_moe_prefill();
+        let flashinfer_decode = optimized_bf16 && !options.native_moe_decode();
+        if flashinfer_decode && options.moe_decode_options().is_some() {
+            candle::bail!("MoE decode tuning options require --native-moe-decode");
+        }
+        if flashinfer_prefill && options.moe_prefill_config().is_some() {
+            candle::bail!("--moe-prefill-config requires --native-moe-prefill");
+        }
+        if flashinfer_decode && cfg.shared_expert.is_none() {
+            candle::bail!(
+                "FlashInfer BF16 MoE decode requires a shared expert; select --native-moe-decode for the native reference"
+            );
+        }
+        let gated_softmax = cfg.expert_activation == Activation::Silu
+            && cfg.router_score_function == RouterScoreFunction::Softmax
+            && cfg.normalize_selected_weights;
+        if optimized_bf16 && !gated_softmax {
+            candle::bail!(
+                "optimized CUDA BF16 MoE requires SiLU and renormalized softmax routing"
+            );
+        }
+        let fp8_config = options.fp8_moe_config();
+        let require_native_fp8 = options.fp8_weights()
+            && optimize_kernel
+            && [fp8_config.prefill, fp8_config.decode]
+                .iter()
+                .any(|p| *p != crate::Fp8MoeKernel::Reference);
         let router = Router::new(cfg, optimize_kernel, vb.pp("gate"))?;
-        let experts = ExpertBank::load(cfg, optimize_kernel, vb.pp("experts"))?;
+        let experts = ExpertBank::load(cfg, options, vb.pp("experts"))?;
         // Block policy decides whether native execution is appropriate. The
         // CUDA runner separately validates hardware, dtype and tensor layout.
         let fused_moe_runner = if optimize_kernel
-            && cfg.expert_activation == Activation::Silu
-            && cfg.router_score_function == RouterScoreFunction::Softmax
-            && cfg.normalize_selected_weights
+            && gated_softmax
+            && (!flashinfer_prefill || !flashinfer_decode)
         {
             match experts.packed_weights() {
                 Some((gate_up, down)) => FusedMoeRunner::new(
@@ -178,35 +252,105 @@ impl SparseMoeBlock {
         } else {
             None
         };
-        let uses_fused_decode = fused_moe_runner.is_some();
+        if optimized_bf16
+            && (!flashinfer_prefill || !flashinfer_decode)
+            && fused_moe_runner.is_none()
+        {
+            candle::bail!(
+                "optimized CUDA BF16 MoE requires native routing and expert kernels; select --optimize-kernel false for host routing"
+            );
+        }
+        // FP8 execution has separate storage and scheduling. The tuned BF16
+        // constructor and its phase branches above retain their original flow.
+        let fp8_runner = if options.fp8_weights()
+            && optimize_kernel
+            && gated_softmax
+            && cfg.experts_per_token == 8
+        {
+            experts
+                .packed_fp8_weights()
+                .map(|weights| Fp8MoeRunner::new(weights, options.fp8_moe_config()))
+                .transpose()?
+                .flatten()
+                .map(Box::new)
+        } else {
+            None
+        };
+        if require_native_fp8 && fp8_runner.is_none() {
+            candle::bail!("requested grouped FP8 MoE profile is unsupported")
+        }
         MOE_BACKEND_LOGGED.call_once(|| {
-            let backend = if uses_fused_decode {
-                "fused-bf16-fp32-mma-decode (reference fallback for unsupported inputs)"
+            let backend = if flashinfer_decode {
+                "flashinfer-bf16-moe-decode-concurrent"
+            } else if fused_moe_runner.is_some() {
+                "fused-bf16-fp32-mma-decode"
+            } else if experts.packed_weights().is_some_and(|(gate, down)| {
+                gate.dtype() == DType::F8E4M3 || down.dtype() == DType::F8E4M3
+            }) {
+                if fp8_runner.is_some() {
+                    "device-grouped native FP8 experts"
+                } else {
+                    "native FP8 projections with portable expert grouping"
+                }
             } else {
-                "Candle reference"
+                "portable expert grouping"
             };
             eprintln!("tau-models sparse MoE backend: {backend}");
         });
         let shared_expert = match &cfg.shared_expert {
-            Some(shared) => Some(SharedExpert::new(
-                shared,
-                cfg.hidden_size,
-                optimize_kernel,
-                vb,
-            )?),
+            Some(shared) => {
+                Some(SharedExpert::new(shared, cfg.hidden_size, options, vb)?)
+            }
             None => None,
         };
-        let prefill_runner = fused_moe_runner
-            .as_ref()
-            .map(FusedMoeRunner::prefill_runner);
+        let flashinfer_runner = if flashinfer_prefill || flashinfer_decode {
+            let (gate_up, down) = experts.packed_weights().ok_or_else(|| {
+                candle::Error::Msg(
+                    "FlashInfer BF16 MoE requires packed expert weights".to_owned(),
+                )
+            })?;
+            Some(FlashInferMoeRunner::new(
+                gate_up,
+                down,
+                cfg.experts_per_token,
+                options.moe_prefill_graph(),
+                flashinfer_decode,
+            )?)
+        } else {
+            None
+        };
+        let prefill_runner = if flashinfer_prefill {
+            None
+        } else {
+            fused_moe_runner
+                .as_ref()
+                .map(FusedMoeRunner::prefill_runner)
+                .transpose()?
+        };
+        if options.moe_prefill_config().is_none()
+            && prefill_runner.as_ref().is_some_and(|runner| {
+                runner.config().gate_up().values() != [16, 64, 64, 4, 1]
+            })
+        {
+            candle::bail!(
+                "automatic BF16 MoE requires fused FC1; select an explicit --moe-prefill-config for separate FC1 and activation"
+            );
+        }
         Ok(Self {
             router,
             experts,
             shared_expert,
-            fused_moe_runner,
+            fused_moe_runner: if flashinfer_decode {
+                None
+            } else {
+                fused_moe_runner
+            },
             prefill_runner,
-            require_native_prefill: false,
-            require_native_decode: false,
+            flashinfer_runner,
+            flashinfer_prefill,
+            fp8_runner,
+            require_native_prefill: optimized_bf16,
+            require_native_decode: optimized_bf16 && !flashinfer_decode,
         })
     }
 
@@ -232,10 +376,22 @@ impl SparseMoeBlock {
             }
             return runner.forward(input, logits);
         }
+        if let Some(runner) = &self.fp8_runner
+            && runner.supports(input, logits, true)
+        {
+            return runner.forward(input, logits, true);
+        }
         if self.require_native_decode {
             candle::bail!(
                 "input cannot execute the requested native MoE decode configuration"
             )
+        }
+        if self
+            .fp8_runner
+            .as_ref()
+            .is_some_and(|r| r.requires_native(true))
+        {
+            candle::bail!("input cannot execute requested grouped FP8 decode")
         }
         // Host routing and grouping are confined to the portable fallback.
         // Eligible GPU decode never constructs a host plan or reads back logits.

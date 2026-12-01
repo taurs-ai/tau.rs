@@ -1,12 +1,31 @@
-//! Minimal generation interface and bridges to existing causal model types.
-//! Tokenization, chat formatting and checkpoint loading remain outside it.
+//! Shared contract for executing a loaded model.
+//!
+//! The engine uses this interface to run prefill and decode, set cache capacity,
+//! reserve and reset sequence state, and request or observe graph execution.
+//! Architecture and component implementations own the underlying state.
 
-use crate::CudaGraphStats;
-use crate::qwen2::Qwen2ForCausalLM;
-use crate::qwen3::Qwen3ForCausalLM;
-use crate::qwen3_5_common::HybridCausalLm;
+mod graph;
+
+pub use graph::CudaGraphStats;
+pub(crate) use graph::GraphPhase;
+
 use candle::Tensor as CandleTensor;
 use tau_metrics::timing::DecodeTimer;
+
+/// Splits a request into positive outer span lengths before model-specific checks.
+pub(crate) fn prefill_span_lengths(
+    tokens: usize,
+    limit: std::num::NonZeroUsize,
+) -> Vec<usize> {
+    let span = limit.get();
+    let full = tokens / span;
+    let tail = tokens % span;
+    let mut lengths = vec![span; full];
+    if tail != 0 {
+        lengths.push(tail);
+    }
+    lengths
+}
 
 /// Minimal model operations required by the shared autoregressive runtime.
 ///
@@ -14,6 +33,20 @@ use tau_metrics::timing::DecodeTimer;
 /// implement it without wrappers. Chat formatting and model loading remain outside
 /// this interface because those behaviors differ by model family.
 pub trait CausalLanguageModel {
+    /// Indicates whether the configured graph prefill accepts partial chunks.
+    fn supports_graph_prefill_tail(&self) -> bool {
+        false
+    }
+
+    /// Returns the validated prefill spans before the request advances cache state.
+    fn prefill_spans(
+        &self,
+        prompt_tokens: usize,
+        chunk_size: std::num::NonZeroUsize,
+    ) -> candle::Result<Vec<usize>> {
+        Ok(prefill_span_lengths(prompt_tokens, chunk_size))
+    }
+
     /// Reserve the request's prompt/output budget where the model supports it.
     /// Candle-owned model families keep their existing allocation policy.
     fn reserve_kv_cache(&mut self, _capacity: usize) -> candle::Result<()> {
@@ -83,7 +116,12 @@ pub trait CausalLanguageModel {
         false
     }
 
-    /// Snapshots capture/replay counters for per-step activity checks. Models
+    /// Configures optional graph diagnostics before inference begins. The engine
+    /// calls this once from --tracing; direct model validation may opt in too.
+    /// This changes observation only, never graph coverage, buffers or arithmetic.
+    fn set_graph_tracing(&mut self, _enabled: bool) {}
+
+    /// Snapshots capture/replay counters for traced per-step activity checks. Models
     /// without graph support return zero; generation subtracts the before-step
     /// snapshot from the after-step snapshot to identify actual graph execution.
     fn cuda_graph_counts(&self) -> CudaGraphStats {
@@ -101,6 +139,16 @@ pub trait CausalLanguageModel {
         Ok((0, 0))
     }
 
+    /// Plans context validation and retained decode scratch for prepared attention.
+    /// Families without prepared attention leave this to their own execution path.
+    fn prepared_attention_capacity(
+        &self,
+        _chunk_size: usize,
+        _context: usize,
+    ) -> candle::Result<Option<PreparedAttentionCapacity>> {
+        Ok(None)
+    }
+
     /// Applies a capacity budget where supported, before request reservation.
     fn set_kv_cache_capacity(&mut self, _capacity: usize) -> candle::Result<()> {
         Ok(())
@@ -110,124 +158,12 @@ pub trait CausalLanguageModel {
     fn set_cuda_graph(&mut self, _mode: crate::CudaGraphMode) {}
 }
 
-impl CausalLanguageModel for Qwen2ForCausalLM {
-    /// Delegates shared-runtime evaluation to Candle's Qwen2 model.
-    fn forward(
-        &mut self,
-        input: &CandleTensor,
-        offset: usize,
-    ) -> candle::Result<CandleTensor> {
-        Qwen2ForCausalLM::forward(self, input, offset)
-    }
-
-    /// Clears Candle's Qwen2 key/value cache.
-    fn clear_kv_cache(&mut self) {
-        Qwen2ForCausalLM::clear_kv_cache(self);
-    }
-}
-
-impl CausalLanguageModel for Qwen3ForCausalLM {
-    /// Delegates shared-runtime evaluation to Candle's Qwen3 model.
-    fn forward(
-        &mut self,
-        input: &CandleTensor,
-        offset: usize,
-    ) -> candle::Result<CandleTensor> {
-        Qwen3ForCausalLM::forward(self, input, offset)
-    }
-
-    /// Clears Candle's Qwen3 key/value cache.
-    fn clear_kv_cache(&mut self) {
-        Qwen3ForCausalLM::clear_kv_cache(self);
-    }
-}
-
-impl<F> CausalLanguageModel for HybridCausalLm<F>
-where
-    F: crate::components::GraphFeedForward,
-{
-    /// Supplies the existing family geometry to the runtime's budget policy.
-    fn kv_memory_per_token(&self, chunk: usize) -> candle::Result<(usize, usize)> {
-        HybridCausalLm::kv_memory_per_token(self, chunk)
-    }
-
-    /// Preserves the model's pre-allocation capacity validation.
-    fn set_kv_cache_capacity(&mut self, capacity: usize) -> candle::Result<()> {
-        HybridCausalLm::set_kv_cache_capacity(self, capacity)
-    }
-
-    /// Retains the current model-owned graph invalidation and selection rules.
-    fn set_cuda_graph(&mut self, mode: crate::CudaGraphMode) {
-        HybridCausalLm::set_cuda_graph(self, mode);
-    }
-
-    /// Delegates the exact replay boundary to the hybrid model's graph owner.
-    fn forward_decode_token_timed(
-        &mut self,
-        token: u32,
-        offset: usize,
-        _device: &candle::Device,
-        timing: &mut DecodeTimer,
-    ) -> candle::Result<CandleTensor> {
-        HybridCausalLm::forward_decode_token_timed(self, token, offset, timing)
-    }
-
-    /// Preserves the host-token entry point so eligible hybrid models update
-    /// retained metadata and replay without first allocating an input tensor.
-    fn forward_decode_token(
-        &mut self,
-        token: u32,
-        offset: usize,
-        _device: &candle::Device,
-    ) -> candle::Result<CandleTensor> {
-        HybridCausalLm::forward_decode_token(self, token, offset)
-    }
-    fn reserve_kv_cache(&mut self, capacity: usize) -> candle::Result<()> {
-        HybridCausalLm::reserve_kv_cache(self, capacity)
-    }
-
-    /// Delegates eager evaluation to tau.rs's shared Qwen3.5 hybrid model.
-    fn forward(
-        &mut self,
-        input: &CandleTensor,
-        offset: usize,
-    ) -> candle::Result<CandleTensor> {
-        HybridCausalLm::forward_eager(self, input, offset)
-    }
-
-    /// Clears attention and DeltaNet state in the hybrid model.
-    fn clear_kv_cache(&mut self) {
-        HybridCausalLm::clear_cache(self);
-    }
-
-    fn forward_prefill_chunk(
-        &mut self,
-        input: &CandleTensor,
-        offset: usize,
-        full_chunk: bool,
-        last_chunk: bool,
-    ) -> candle::Result<Option<CandleTensor>> {
-        HybridCausalLm::forward_prefill_chunk(
-            self, input, offset, full_chunk, last_chunk,
-        )
-    }
-
-    fn forward_decode(
-        &mut self,
-        input: &CandleTensor,
-        offset: usize,
-    ) -> candle::Result<CandleTensor> {
-        // Delegate to HybridCausalLm's decode dispatch.
-        HybridCausalLm::forward_decode(self, input, offset)
-    }
-
-    fn cuda_graph_enabled(&self) -> bool {
-        HybridCausalLm::cuda_graph_enabled(self)
-    }
-
-    /// Exposes the hybrid model's combined complete-forward and per-layer graph
-    /// counters to the shared generation loop without changing their scope.
-    fn cuda_graph_counts(&self) -> CudaGraphStats {
-        HybridCausalLm::cuda_graph_counts(self)
-    }
+/// Startup requirements for the prepared attention kernels selected by a model.
+/// The server validates the requested context against `max_context`, charges
+/// decode scratch alongside retained prefill buffers, then reserves cache on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreparedAttentionCapacity {
+    pub max_context: usize,
+    pub prefill_rows: usize,
+    pub decode_workspace_bytes: usize,
 }

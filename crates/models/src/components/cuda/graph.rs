@@ -51,8 +51,10 @@ impl<F: FnMut() -> Result<()>> CapturedGraph<F> {
     ///
     /// # Safety
     /// The closure must own or borrow every resource needed through replay (including
-    /// weights and persistent input/output/state buffers). All work must use this
-    /// device's active stream. All tensors must have been allocated with event tracking
+    /// weights and persistent input/output/state buffers). The device stream is
+    /// the capture origin. Owned branch streams must fork from it with an event
+    /// after their input is ready and join it before returning. All tensors
+    /// must have been allocated with event tracking
     /// disabled (use new_capture_device before allocating them). Temporary graph
     /// allocations must be freed within the captured operation; persistent
     /// allocations must predate capture. The caller
@@ -141,6 +143,12 @@ impl<F: FnMut() -> Result<()>> CapturedGraph<F> {
         stream.context().check_err().map_err(cuda_error)
     }
 
+    /// Makes teardown wait for every stream before the retained operation
+    /// releases buffers touched by a captured expert fork.
+    pub(crate) fn synchronize_context_on_drop(&mut self) {
+        self.graph.owns_branch_work = true;
+    }
+
     /// Audit once after instantiation: prepared forward must own all workspace
     /// before capture, including library scratch. Allocation nodes are forbidden.
     pub(crate) fn allocation_nodes(&self) -> Result<usize> {
@@ -171,6 +179,17 @@ impl<F: FnMut() -> Result<()>> CapturedGraph<F> {
         }
         Ok(allocations)
     }
+}
+
+/// Ends this worker if CUDA has not confirmed that decode storage can be
+/// scrubbed and released. Unwinding would release suspect GPU allocations.
+pub(super) fn exit_on_decode_teardown_failure(error: impl std::fmt::Display) -> ! {
+    use std::io::Write;
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "CUDA decode teardown failed: {error}"
+    );
+    std::process::exit(1);
 }
 
 fn cuda_error(error: result::DriverError) -> candle::Error {
@@ -207,6 +226,7 @@ impl StreamCapture {
             device,
             graph,
             executable: ptr::null_mut(),
+            owns_branch_work: false,
             _thread_bound: PhantomData,
         })
     }
@@ -236,6 +256,7 @@ struct GraphHandles {
     device: CudaDevice,
     graph: sys::CUgraph,
     executable: sys::CUgraphExec,
+    owns_branch_work: bool,
     _thread_bound: PhantomData<Rc<()>>,
 }
 
@@ -248,10 +269,37 @@ impl GraphHandles {
             .map_err(cuda_error)?;
         Ok(count)
     }
+
+    /// Retires the only executable handle before workspace scrubbing. The
+    /// caller terminates the worker if CUDA fails to confirm retirement.
+    fn retire_with_branch_work(
+        &mut self,
+    ) -> std::result::Result<(), result::DriverError> {
+        let executable = std::mem::replace(&mut self.executable, ptr::null_mut());
+        let graph = std::mem::replace(&mut self.graph, ptr::null_mut());
+        let stream = self.device.cuda_stream();
+        stream.context().synchronize()?;
+        // SAFETY: These handles were exclusively owned and the context confirms
+        // that every stream, including the routed branch, has completed.
+        unsafe {
+            result::graph::exec_destroy(executable)?;
+            result::graph::destroy(graph)?;
+        }
+        Ok(())
+    }
 }
 
 impl Drop for GraphHandles {
     fn drop(&mut self) {
+        if self.owns_branch_work {
+            if let Err(error) = self.retire_with_branch_work() {
+                exit_on_decode_teardown_failure(error);
+            }
+            return;
+        }
+        if self.graph.is_null() {
+            return;
+        }
         let stream = self.device.cuda_stream();
         let context = stream.context();
         context.record_err(context.bind_to_thread());

@@ -32,22 +32,9 @@ fn missing_samples_preserve_partial_peaks_and_unknown_baselines() {
 }
 
 #[test]
-fn cpu_reports_null_without_creating_a_sampler() {
-    let metrics = VramMetrics::start("cpu", 1, &candle::Device::Cpu);
-    assert!(metrics.sampler.is_none());
-    let snapshot = metrics.unavailable.clone();
-    let json = serde_json::to_value(snapshot).unwrap();
-    for key in [
-        "vram_start_bytes",
-        "vram_end_bytes",
-        "vram_peak_sampled_bytes",
-        "vram_peak_delta_bytes",
-    ] {
-        assert!(json[key].is_null());
-    }
-    assert!(json["vram_error"].as_str().unwrap().contains("CUDA device"));
-    // Drop and finalization both work when NVML was never initialized.
-    assert_eq!(metrics.finish(Some("failed")).vram_samples, 0);
+fn explicit_vram_metrics_reject_cpu() {
+    let error = VramMetrics::start("cpu", 1, &candle::Device::Cpu).unwrap_err();
+    assert!(error.contains("CUDA device"));
 }
 
 #[test]
@@ -64,7 +51,7 @@ fn samples_live_cuda_process_memory() {
     let device = candle::Device::new_cuda(0).unwrap();
     let retained =
         candle::Tensor::zeros(1024 * 1024, candle::DType::F32, &device).unwrap();
-    let metrics = VramMetrics::start("live", 1, &device);
+    let metrics = VramMetrics::start("live", 1, &device).unwrap();
     let snapshot = metrics.finish(None);
     assert!(snapshot.vram_error.is_none(), "{:?}", snapshot.vram_error);
     assert!(snapshot.vram_start_bytes.unwrap() >= 4 * 1024 * 1024);

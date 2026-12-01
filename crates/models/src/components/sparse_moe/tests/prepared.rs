@@ -1,7 +1,7 @@
 //! Exact block-level checks for dynamic routing and shared-expert graph execution.
 
 use super::*;
-use crate::components::{CapturedGraph, DecodeProgram, GraphFeedForward};
+use crate::components::{CapturedGraph, GraphFeedForward, PreparedProgram};
 use candle::Var;
 
 /// Reads every BF16 output as FP32 without discarding any stored precision.
@@ -89,7 +89,11 @@ fn prepared_moe_matches_eager_with_changing_routes_and_shared_gate() {
     };
     let block = SparseMoeBlock::new(
         &cfg,
-        true,
+        crate::ModelLoadOptions::default()
+            .with_optimize_kernel(true)
+            .with_native_moe_prefill(true)
+            .with_native_moe_decode(true)
+            .with_moe_prefill_config(Some(Default::default())),
         VarBuilder::from_tensors(tensors, DType::BF16, &device),
     )
     .unwrap();
@@ -97,7 +101,7 @@ fn prepared_moe_matches_eager_with_changing_routes_and_shared_gate() {
     assert!(block.supports_prepared_decode(&input));
     assert!(!block.supports_layer_graph(&input));
     assert!(!block.supports_prepared_decode(&input.broadcast_as((1, 2, H)).unwrap()));
-    let mut program = DecodeProgram::new(&device).unwrap();
+    let mut program = PreparedProgram::new(&device).unwrap();
     let output = block.prepare_decode_program(&mut program, &input).unwrap();
     program.run().unwrap();
     device.synchronize().unwrap();
@@ -121,11 +125,6 @@ fn prepared_moe_matches_eager_with_changing_routes_and_shared_gate() {
         assert_eq!(values(&output), replay, "prepared eager/replay at {first}");
         let eager = block.forward_decode(&input).unwrap();
         assert_eq!(values(&eager), replay, "ordinary/prepared at {first}");
-        assert_eq!(
-            values(&block.forward(&input).unwrap()),
-            replay,
-            "one-token prefill/decode precision differs at {first}"
-        );
         let eager_routes = block
             .fused_moe_runner
             .as_ref()

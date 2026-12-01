@@ -1,0 +1,9 @@
+// Internal FP8 gate/up calibration. One entry selects and compiles one strategy.
+// To trial a production GPU, add a row with a unique slot (0..255), its CUDA
+// capability and SM count, and the exact projection shape. Build for that SM.
+// Fields: slot, major, minor, SMs, rows, columns, inner,
+//         tile M, tile N, warps, K128 stages, row groups,
+//         cooperative matrix loads, reuse pipeline barrier, paired BF16 stores.
+// The last three switches are 0/1. An absent match keeps normal auto selection.
+// The local RTX 5060 Ti entry is qualified on complete 256-row dense 4B chunks.
+FP8_GATE_UP(0, 12, 0, 36, 256, 18432, 2560, 64, 128, 4, 2, 4, 1, 1, 1)

@@ -35,10 +35,16 @@ NVIDIA architecture, set both `CUDA_COMPUTE_CAP` and `TAU_CUDA_ARCH` to the targ
 compute capability accepted by the CUDA toolchain (for example, `90` for H200).
 Build and validate on the intended hardware.
 
+Optimized CUDA BF16 serving requires matching FlashInfer 0.7.6 bundles for
+Gated DeltaNet and full attention. MoE models also require the routed-expert
+bundle. Prepare the bundles for the target GPU and set
+`TAU_FLASHINFER_BUNDLE_DIR` to their installation root. Follow the
+[FlashInfer deployment instructions](third_party/flashinfer/README.md).
+
 ## Run
 
 ```sh
-./target/release/tau-server \
+TAU_FLASHINFER_BUNDLE_DIR=/path/to/flashinfer ./target/release/tau-server \
   --model /path/to/model \
   --device gpu \
   --dtype bf16 \

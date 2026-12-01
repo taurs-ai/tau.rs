@@ -45,8 +45,8 @@ pub trait ChatInferenceEngine: InferenceEngine {
     /// Runs one chat request with generation options.
     ///
     /// The inputs are ordered chat messages and optional generation settings. The
-    /// default implementation rejects template controls, uses the latest user message,
-    /// falls back to the final message, and calls `infer_text`. Implementations
+    /// default text-only adapter requires a single user message and calls
+    /// `infer_text`. Implementations
     /// return `InferenceError` when validation or generation fails.
     fn chat_with_options(
         &mut self,
@@ -54,15 +54,16 @@ pub trait ChatInferenceEngine: InferenceEngine {
         options: ChatOptions,
     ) -> Result<String, InferenceError> {
         options.template_options().require_supported(false)?;
-        let message = messages
-            .iter()
-            .rev()
-            .find(|message| message.role == "user")
-            .or_else(|| messages.last())
-            .ok_or_else(|| {
-                InferenceError::Backend("messages must not be empty".to_owned())
-            })?;
-
+        let [message] = messages else {
+            return Err(InferenceError::Backend(
+                "the text-only engine requires exactly one user message".to_owned(),
+            ));
+        };
+        if message.role != "user" {
+            return Err(InferenceError::Backend(
+                "the text-only engine requires a user message".to_owned(),
+            ));
+        }
         self.infer_text(&message.content)
     }
 
@@ -229,23 +230,21 @@ mod tests {
         }
     }
 
-    /// Verifies that the default chat adapter uses the latest user message.
-    ///
-    /// The test sends system and user messages to a text-only echo engine wrapped by
-    /// `ChatEngine`. It fails by panicking if chat selection or text delegation
-    /// changes.
+    /// A text-only engine accepts one user message and rejects unused history.
     #[test]
-    fn chat_engine_echoes_latest_user_message() {
+    fn chat_engine_requires_one_user_message() {
         let mut engine = ChatEngine::new(EchoTextEngine);
-        let messages = [
-            ChatMessage::new("system", "ignore"),
-            ChatMessage::new("user", "hello"),
-            ChatMessage::new("assistant", "old"),
-            ChatMessage::new("user", "latest"),
-        ];
-
-        let output = engine.chat(&messages).unwrap();
-
-        assert_eq!(output, "latest");
+        let user = ChatMessage::new("user", "hello");
+        assert_eq!(engine.chat(std::slice::from_ref(&user)).unwrap(), "hello");
+        assert!(
+            engine
+                .chat(&[ChatMessage::new("system", "instructions"), user])
+                .is_err()
+        );
+        assert!(
+            engine
+                .chat(&[ChatMessage::new("assistant", "old")])
+                .is_err()
+        );
     }
 }

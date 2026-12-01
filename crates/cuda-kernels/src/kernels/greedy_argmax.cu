@@ -1,5 +1,5 @@
-// Deterministic vocabulary argmax. All comparisons use integer keys so signed
-// zeros and subnormals retain their FP32 total order, independent of FP math.
+// Deterministic vocabulary argmax. Integer keys preserve FP32 subnormals and
+// treat both signs of zero as equal, independent of device floating-point mode.
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <cstdint>
@@ -8,6 +8,8 @@ namespace {
 constexpr unsigned kThreads = 256;
 constexpr unsigned kItemsPerBlock = 1024;
 
+// A lane's best valid logit. The reduction compares its ordered score and token
+// ID across lanes, and carries validity through empty lanes and vocabulary tails.
 struct Candidate {
     unsigned key;
     unsigned token;
@@ -18,15 +20,16 @@ struct Candidate {
 // vocabulary containing only negative infinities still has a valid maximum.
 __device__ Candidate candidate(unsigned bits, unsigned token) {
     if ((bits & 0x7fffffffU) > 0x7f800000U) return {0, 0, 0};
+    if ((bits & 0x7fffffffU) == 0) bits = 0;
     unsigned key = bits ^ ((bits & 0x80000000U) ? 0xffffffffU : 0x80000000U);
     return {key, token, 1};
 }
 
-// Valid candidates use the total order (FP32 key, token ID). Its maximum is
-// associative, so warp/block partitioning cannot change the CPU reference winner.
+// Following the CPU rule, greater scores win and equal scores prefer lower IDs.
+// This ordering makes the winner independent of warp and block partitioning.
 __device__ Candidate better(Candidate a, Candidate b) {
     if (!b.valid) return a;
-    if (!a.valid || b.key > a.key || (b.key == a.key && b.token > a.token)) return b;
+    if (!a.valid || b.key > a.key || (b.key == a.key && b.token < a.token)) return b;
     return a;
 }
 

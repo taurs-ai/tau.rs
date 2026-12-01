@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "scope": "native_w8a8_operator_reference",
+  "packages": {
+    "sglang": "0.5.22",
+    "torch": "2.14.1",
+    "triton": "3.8.0"
+  },
+  "gpu": "NVIDIA GeForce RTX 5060 Ti",
+  "compute_capability": [
+    12,
+    0
+  ],
+  "generator_sha256": "b3dc5836e67c002dc91ba34c5d8e0de34b6df888f6ef018443fc24cff25bda39",
+  "source_sha256": {
+    "srt/layers/quantization/fp8_utils.py": "31ee485f151f504d70a7c7e7e99d067d8fc412c9c3434ce0336545927b0585e6",
+    "kernels/ops/quantization/fp8_kernel.py": "f5b428f2cb51b7707b19dd7b55e9ef61818a5f99b1cb382cd5e811429dd46806",
+    "kernels/ops/gemm/fp8_kernel.py": "5acaab0445462335a9ef3673f15d5221aae7e6065d56b7ecdd38f882f92ca904"
+  },
+  "storage_reference": {
+    "sglang_version": "0.5.22",
+    "torch_version": "2.14.1+cu130",
+    "sglang_source": "sglang/srt/layers/quantization/fp8_utils.py",
+    "sglang_source_sha256": "31ee485f151f504d70a7c7e7e99d067d8fc412c9c3434ce0336545927b0585e6",
+    "functions": {
+      "block_quant_dequant": "4f6803e4537a643ac3a1d0067a6173cedd146c61b204635feebda00a2e7cd53b",
+      "per_block_cast_to_fp8": "8e4f3a068e11e2a2984e96ce5afa3d9421c3b1f8b3f5fe8d7fc7a0c64e84420c",
+      "ceil_to_ue8m0": "7f6c4cb880c2626c7dc12c5e46a3f6c3b0f9ef42e46a7ca8377167a2d6ea81c1",
+      "ceil_align": "b2c7596a18a4eaa7a0be6b29de7a4912ed619cb5785237e90e0f1196c579fc8b",
+      "ceil_div": "bb69d4df597969a0511c36bd9d3f52fa560edd43d8ca5c2fc7062c106efc6e06"
+    },
+    "dequantizer_sha256": "d2bf8c665303750cf7b5851fd78b4b4384b6d73bb0e9e9d1c77dbf3ff27818b7"
+  },
+  "cases": [
+    {
+      "file": "case-0.safetensors",
+      "sha256": "ba43987985041371d1b0e6dd31acb1bc5b04c604eae67c3b3304f8a3b6a1fe07",
+      "shape_mnk": [
+        1,
+        128,
+        128
+      ]
+    },
+    {
+      "file": "case-1.safetensors",
+      "sha256": "88e1d651b501684c62bdc3d46d4f1d09dce18ce3dfb21bd57ac6c27e423d2e26",
+      "shape_mnk": [
+        17,
+        256,
+        384
+      ]
+    },
+    {
+      "file": "case-2.safetensors",
+      "sha256": "a41ebab6b2c7198100ab022c042afd670255761ff2d14543129f88d387e8c314",
+      "shape_mnk": [
+        33,
+        128,
+        256
+      ]
+    },
+    {
+      "file": "case-3.safetensors",
+      "sha256": "f4da53ab638b0226a72735464c3817a2f7130fead3b4aa68e6001fce4c5871a0",
+      "shape_mnk": [
+        3,
+        128,
+        2560
+      ]
+    }
+  ],
+  "policy": {
+    "quantized_input": "exact bytes",
+    "input_scale": "exact F32",
+    "output": "one BF16 ULP + independent FP32 dot bound",
+    "actual_path": "mma.sync E4M3 required; no BF16 weight expansion"
+  }
+}

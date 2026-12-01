@@ -1,0 +1,6 @@
+// Slot, compute major/minor, SM count, M/N/K, tile M/N, operand stages, role.
+// Exact prepared-prefill presets from the dense Qwen3.5-4B FP8 graph.
+FP8_TMA(0, 12, 0, 36, 256, 18432, 2560, 64, 128, 2, Input)
+FP8_TMA(1, 12, 0, 36, 256, 12288, 2560, 64, 128, 2, Input)
+FP8_TMA(2, 12, 0, 36, 256, 2560, 4096, 64, 64, 2, GdnAttentionOutput)
+FP8_TMA(3, 12, 0, 36, 256, 2560, 9216, 64, 64, 2, MlpDown)

@@ -4,6 +4,34 @@ use super::*;
 use candle::{DType, Device};
 use std::collections::HashMap;
 
+#[test]
+fn dense_prefill_swiglu_defaults_to_vector8_on_blackwell() {
+    use SiluAndMulBf16Prefill::{Vector8, Vector16};
+    for capability in [(10, 0), (10, 3), (11, 0), (12, 0), (12, 1)] {
+        assert_eq!(select_prefill_swiglu(Some(capability), None), Some(Vector8));
+        assert_eq!(
+            select_prefill_swiglu(Some(capability), Some("16")),
+            Some(Vector16)
+        );
+    }
+    for capability in [None, Some((8, 9)), Some((13, 0))] {
+        assert_eq!(select_prefill_swiglu(capability, None), None);
+        assert_eq!(select_prefill_swiglu(capability, Some("16")), None);
+    }
+}
+
+#[test]
+fn hopper_prefill_swiglu_requires_an_explicit_calibration_width() {
+    use SiluAndMulBf16Prefill::{Vector8, Vector16};
+    let capability = Some((9, 0));
+    assert_eq!(select_prefill_swiglu(capability, None), None);
+    assert_eq!(select_prefill_swiglu(capability, Some("8")), Some(Vector8));
+    assert_eq!(
+        select_prefill_swiglu(capability, Some("16")),
+        Some(Vector16)
+    );
+}
+
 /// The explicit weighted path must not change dense forward or its handle
 /// precision. Check every stored bit before/after a routed-style invocation.
 #[test]
@@ -31,7 +59,7 @@ fn weighted_projection_preserves_ordinary_dense_forward() {
         32,
         16,
         Activation::Silu,
-        true,
+        crate::ModelLoadOptions::default().with_optimize_kernel(true),
         VarBuilder::from_tensors(weights, DType::BF16, &device),
     )
     .unwrap();
@@ -73,7 +101,14 @@ fn applies_gated_projection_sequence() {
         ("down_proj.weight".to_owned(), identity),
     ]);
     let vb = VarBuilder::from_tensors(tensors, DType::F32, &device);
-    let mlp = Mlp::new(2, 2, Activation::Relu, true, vb).unwrap();
+    let mlp = Mlp::new(
+        2,
+        2,
+        Activation::Relu,
+        crate::ModelLoadOptions::default().with_optimize_kernel(true),
+        vb,
+    )
+    .unwrap();
     let input = Tensor::new(&[[-1f32, 2.0]], &device).unwrap();
 
     let output = mlp.forward(&input).unwrap().to_vec2::<f32>().unwrap();
@@ -103,6 +138,8 @@ fn packed_candle_fallback_matches_separate_projection() {
         GateUpProjection::Separate { .. }
     ));
     let packed = Mlp {
+        prefill_swiglu: None,
+        trace_graphs: false,
         decode_graph: None,
         prefill_graph: None,
         hidden_size: 2,

@@ -1,9 +1,40 @@
 //! Pure KV memory-budget arithmetic. Device queries and model mutation belong
 //! to the factory; callers supply the measured memory and per-token estimates.
 
+use super::{EngineOptions, options::TokenLimits};
 use crate::InferenceError;
 use crate::model::ModelLoadError;
 
+impl TokenLimits {
+    /// Resolves omitted settings and rejects a context that the pool or checkpoint cannot hold.
+    pub(super) fn resolve(
+        self,
+        model_context: usize,
+    ) -> Result<(usize, usize), ModelLoadError> {
+        let default = EngineOptions::DEFAULT_SERVING_TOKEN_LIMIT;
+        let context = self.context_length.unwrap_or(default.min(model_context));
+        let pool = self.max_total_tokens.unwrap_or(default);
+        if context == 0 || pool == 0 {
+            return Err(ModelLoadError::InvalidConfig(
+                "serving token limits must be positive".to_owned(),
+            ));
+        }
+        if context > model_context {
+            return Err(ModelLoadError::InvalidConfig(format!(
+                "--context-length {context} exceeds the checkpoint context of {model_context} tokens"
+            )));
+        }
+        if context > pool {
+            return Err(ModelLoadError::InvalidConfig(format!(
+                "--context-length {context} exceeds --max-total-tokens {pool}; set the KV pool to at least {context} tokens"
+            )));
+        }
+        Ok((context, pool))
+    }
+}
+
+/// Retains the charged workspace reserve and cache capacity for a loaded model.
+/// The factory computes the budget once and uses it to admit pooled requests.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct KvCacheBudget {
     pub(super) max_kv_cache_capacity: usize,
@@ -20,6 +51,7 @@ impl KvCacheBudget {
         kv_bytes_per_token: usize,
         workspace_bytes_per_token: usize,
         concurrent_requests: usize,
+        measured_headroom: Option<usize>,
     ) -> Result<Self, ModelLoadError> {
         if free_bytes > total_bytes
             || kv_bytes_per_token == 0
@@ -29,12 +61,11 @@ impl KvCacheBudget {
                 "invalid KV memory budget inputs".to_owned(),
             ));
         }
-        // The caller measures after loading weights. Leave the larger of 2 GiB
-        // and one quarter of VRAM for activations, GDN state, capture and allocator
-        // slack.
-        // Additionally charge context-scaled attention workspace for each token.
+        // The caller measures free memory after loading weights. Charge the
+        // context-scaled workspace separately from activations and graph scratch.
         // A free-memory snapshot cannot protect against later external GPU users.
-        let headroom_bytes = (2 * 1024 * 1024 * 1024).max(total_bytes / 4);
+        let headroom_bytes =
+            measured_headroom.unwrap_or_else(|| workspace_headroom(total_bytes));
         let per_token = kv_bytes_per_token
             .checked_add(workspace_bytes_per_token)
             .ok_or_else(|| {
@@ -59,6 +90,52 @@ impl KvCacheBudget {
     pub(super) fn per_request_capacity(self, context_window: usize) -> usize {
         (self.max_kv_cache_capacity / self.concurrent_requests).min(context_window)
     }
+
+    /// Charges persistent K/V for the pool and retained attention scratch for one context.
+    /// The server rejects insufficient space before advertising the requested limits.
+    pub(super) fn validate_server_memory(
+        free: usize,
+        total: usize,
+        kv: usize,
+        workspace: usize,
+        decode_workspace_bytes: usize,
+        context: usize,
+        pool: usize,
+        measured_headroom: Option<usize>,
+    ) -> Result<usize, ModelLoadError> {
+        let headroom = measured_headroom.unwrap_or_else(|| workspace_headroom(total));
+        let required = kv
+            .checked_mul(pool)
+            .and_then(|bytes| bytes.checked_add(workspace.checked_mul(context)?))
+            .and_then(|bytes| bytes.checked_add(decode_workspace_bytes))
+            .and_then(|bytes| bytes.checked_add(headroom))
+            .ok_or_else(|| {
+                ModelLoadError::InvalidConfig("KV memory estimate overflow".to_owned())
+            })?;
+        if required > free {
+            return Err(ModelLoadError::InvalidConfig(format!(
+                "--max-total-tokens {pool} and --context-length {context} require {required} free VRAM bytes after loading weights, available {free}; reduce the requested limits"
+            )));
+        }
+        Ok(headroom)
+    }
+}
+
+fn workspace_headroom(total: usize) -> usize {
+    (2 * 1024 * 1024 * 1024).max(total / 4)
+}
+
+/// Returns measured workspace headroom for a device running the CUTLASS
+/// BF16 MoE prefill profile. Model weights have already been charged.
+pub(super) fn measured_cutlass_headroom(device_name: &str) -> Option<usize> {
+    const GIB: usize = 1024 * 1024 * 1024;
+    if device_name.starts_with("NVIDIA H200") {
+        Some(16 * GIB)
+    } else if device_name == "NVIDIA GeForce RTX 5060 Ti" {
+        Some(2 * GIB)
+    } else {
+        None
+    }
 }
 
 /// Pure request-limit failures. The engine owns failure logging and API reporting.
@@ -66,6 +143,10 @@ impl KvCacheBudget {
 pub(super) enum RequestLimitError {
     KvCapacityExceeded {
         prompt_tokens: usize,
+        capacity: usize,
+    },
+    KvReservationExceeded {
+        requested_tokens: usize,
         capacity: usize,
     },
     TokenBudgetOverflow,
@@ -85,6 +166,12 @@ impl From<RequestLimitError> for InferenceError {
                 "prompt has {prompt_tokens} tokens but the KV cache limit is \
                  {capacity}; shorten the prompt to leave room for output"
             ),
+            RequestLimitError::KvReservationExceeded {
+                requested_tokens,
+                capacity,
+            } => format!(
+                "request needs {requested_tokens} KV tokens but the KV cache limit is {capacity}"
+            ),
             RequestLimitError::TokenBudgetOverflow => {
                 "request token budget overflow".to_owned()
             }
@@ -98,6 +185,41 @@ impl From<RequestLimitError> for InferenceError {
         };
         Self::Backend(message)
     }
+}
+
+/// Validates the full serving request without shortening its output budget.
+/// The last sampled token is returned without being fed back into the model.
+pub(super) fn validate_serving_request(
+    prompt_tokens: usize,
+    requested_limit: usize,
+    context_window: usize,
+    budget: Option<KvCacheBudget>,
+) -> Result<usize, RequestLimitError> {
+    if prompt_tokens > context_window {
+        return Err(RequestLimitError::ContextOverflow {
+            requested_tokens: prompt_tokens,
+            context_window,
+        });
+    }
+    let needed = prompt_tokens
+        .checked_add(requested_limit.saturating_sub(1))
+        .ok_or(RequestLimitError::TokenBudgetOverflow)?;
+    if let Some(budget) = budget {
+        let capacity = budget.max_kv_cache_capacity / budget.concurrent_requests;
+        if needed > capacity {
+            return Err(RequestLimitError::KvReservationExceeded {
+                requested_tokens: needed,
+                capacity,
+            });
+        }
+    }
+    if needed > context_window {
+        return Err(RequestLimitError::ContextOverflow {
+            requested_tokens: needed,
+            context_window,
+        });
+    }
+    Ok(requested_limit)
 }
 
 /// Limits outputs while retaining the full prompt and checking the model context.

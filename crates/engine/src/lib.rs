@@ -6,18 +6,9 @@ mod instrumentation;
 pub use tau_models as model;
 mod generation;
 pub mod model_engine;
-pub mod qwen2_engine;
 pub mod qwen3_5_engine;
 pub mod qwen3_5_moe_engine;
 pub mod qwen3_engine;
-
-pub mod safetensor_engine {
-    pub use crate::qwen2_engine::*;
-}
-
-pub mod safetensors_engine {
-    pub use crate::qwen2_engine::*;
-}
 
 pub use candle::Device;
 pub use chat::{
@@ -26,17 +17,17 @@ pub use chat::{
 };
 pub use engine::{InferenceEngine, LOOPBACK_MODEL_ID, LoopbackEngine};
 pub use model::{
-    AttentionBlockSize, CudaGraphMode, ModelDType, ModelLoadError, ModelLoadOptions,
-    ModelShard, MoeDecodeConfig, MoeDecodeOptions, MoeDecodeProfile,
-    MoeDecodeResolution, MoeDecodeSelection, MoePrefillConfig, MoePrefillTile,
-    TensorInfo,
+    AttentionBlockSize, CudaGraphMode, Fp8DecodeAttentionConfig, Fp8DecodeKernel,
+    Fp8MoeConfig, Fp8MoeKernel, Fp8PrefillKernel, GdnPrefillWarps, ModelDType,
+    ModelLoadError, ModelLoadOptions, ModelShard, MoeDecodeConfig, MoeDecodeOptions,
+    MoeDecodeProfile, MoeDecodeResolution, MoeDecodeSelection, MoePrefillConfig,
+    MoePrefillTile, TensorInfo,
 };
 pub use model_engine::{
     EngineOptions, load_model_engine, load_model_engine_with_chat_template,
     load_model_engine_with_chat_template_selection, load_model_engine_with_dtype,
     load_model_engine_with_options, load_model_engine_with_runtime_options,
 };
-pub use qwen2_engine::Qwen2SafetensorsEngine;
 pub use qwen3_5_engine::Qwen3_5SafetensorsEngine;
 pub use qwen3_5_moe_engine::Qwen3_5MoeSafetensorsEngine;
 pub use qwen3_engine::Qwen3SafetensorsEngine;

@@ -1,4 +1,5 @@
 //! Runtime text decoding, logit readback and greedy sampling.
+//! This module defines shared generation constructs.
 
 mod greedy;
 pub(crate) use greedy::GpuGreedy;
@@ -69,10 +70,10 @@ pub(crate) fn logits_values_profiled(
 /// Selects a token by deterministic greedy argmax over host logits.
 ///
 /// Each slice index is a vocabulary token ID. The CPU scan ignores NaNs and
-/// selects the greatest remaining logit using `f32::total_cmp`: infinities are
-/// valid candidates, and positive zero ranks above negative zero. If multiple
-/// logits compare equal, the last (highest-index) token wins. Selection uses the
-/// raw logits directly, without softmax or random sampling.
+/// selects the greatest remaining numeric logit. Infinities are valid and both
+/// signs of zero compare equally. Equal maxima choose the lowest token ID,
+/// matching SGLang's greedy selection on finite logits. Selection uses the raw
+/// logits directly, without softmax or random sampling.
 ///
 /// Returns `InferenceError::Backend` if the slice is empty, all logits are NaN,
 /// or the selected index cannot fit in `u32`. EOS tokens participate normally;
@@ -83,7 +84,13 @@ pub(crate) fn next_token_from_values(values: &[f32]) -> Result<u32, InferenceErr
         .iter()
         .enumerate()
         .filter(|(_, value)| !value.is_nan())
-        .max_by(|(_, lhs), (_, rhs)| lhs.total_cmp(rhs))
+        .max_by(|(lhs_id, lhs), (rhs_id, rhs)| {
+            if lhs == rhs {
+                rhs_id.cmp(lhs_id)
+            } else {
+                lhs.total_cmp(rhs)
+            }
+        })
         .map(|(index, _)| index)
         .ok_or_else(|| {
             InferenceError::Backend("model logits are all NaN".to_owned())

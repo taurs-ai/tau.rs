@@ -26,6 +26,8 @@ struct SequenceModel {
     reservations: Vec<(usize, usize)>,
     fail_reservation: bool,
     graph_activity: crate::model::CudaGraphStats,
+    graph_tracing: bool,
+    graph_snapshots: std::cell::Cell<usize>,
 }
 
 impl CausalLanguageModel for SequenceModel {
@@ -76,7 +78,12 @@ impl CausalLanguageModel for SequenceModel {
         self.forward(input, offset)
     }
 
+    fn set_graph_tracing(&mut self, enabled: bool) {
+        self.graph_tracing = enabled;
+    }
+
     fn cuda_graph_counts(&self) -> crate::model::CudaGraphStats {
+        self.graph_snapshots.set(self.graph_snapshots.get() + 1);
         self.calls.iter().fold(
             Default::default(),
             |counts: crate::model::CudaGraphStats, _| counts.merge(self.graph_activity),
@@ -114,6 +121,8 @@ fn sequence_engine(options: EngineOptions) -> CausalModelEngine<SequenceModel> {
                 reservations: Vec::new(),
                 fail_reservation: false,
                 graph_activity: Default::default(),
+                graph_tracing: false,
+                graph_snapshots: std::cell::Cell::new(0),
             },
             tokenizer,
             generation_config: GenerationConfig {

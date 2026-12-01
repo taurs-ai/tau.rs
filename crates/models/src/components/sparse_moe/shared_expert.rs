@@ -34,6 +34,37 @@ struct SharedExpertGate {
 }
 
 impl SharedExpert {
+    /// Checks the prefill shared branch independently of routed expert capacity.
+    pub(super) fn supports_prepared_prefill(&self, input: &Tensor) -> bool {
+        use crate::components::GraphFeedForward;
+        self.native_gate
+            && self.mlp.supports_prepared_prefill(input)
+            && self.gate.as_ref().is_none_or(|g| {
+                g.activation == Activation::Sigmoid
+                    && g.projection.bias().is_none()
+                    && g.projection.weight().dtype() == input.dtype()
+            })
+    }
+
+    /// Composes the chunk's shared MLP with its unchanged FP32 gate/add kernel.
+    pub(super) fn prepare_prefill_combine(
+        &self,
+        program: &mut crate::components::PreparedProgram,
+        input: &Tensor,
+        routed: &Tensor,
+    ) -> CandleResult<Tensor> {
+        use crate::components::GraphFeedForward;
+        let shared = self.mlp.prepare_prefill_program(program, input)?;
+        match &self.gate {
+            Some(gate) => program.moe_shared_combine(
+                input,
+                gate.projection.weight(),
+                &shared,
+                routed,
+            ),
+            None => program.add(routed, &shared),
+        }
+    }
     /// Applies the CUDA FP32 gate/add contract while retaining the ordinary
     /// dense shared MLP. Other devices/dtypes keep the portable implementation.
     pub(super) fn combine(&self, xs: &Tensor, routed: &Tensor) -> CandleResult<Tensor> {
@@ -58,7 +89,7 @@ impl SharedExpert {
                     &gate.projection.forward(xs)?,
                 );
             }
-            return crate::components::cuda::moe_shared_combine(
+            return super::cuda::moe_shared_combine(
                 xs,
                 gate.projection.weight(),
                 &shared,
@@ -90,19 +121,39 @@ impl SharedExpert {
     /// through the same FP32 dot/sigmoid/FMA used by ordinary MoE execution.
     pub(super) fn prepare_decode_combine(
         &self,
-        program: &mut crate::components::DecodeProgram,
+        program: &mut crate::components::PreparedProgram,
         input: &Tensor,
         routed: &Tensor,
     ) -> CandleResult<Tensor> {
-        let output = self.mlp.prepare_decode_program(program, input)?;
+        let output = self.prepare_shared_decode(program, input)?;
+        self.combine_shared_decode(program, input, routed, &output)
+    }
+
+    /// Prepares the shared MLP before its merge with routed experts.
+    pub(super) fn prepare_shared_decode(
+        &self,
+        program: &mut crate::components::PreparedProgram,
+        input: &Tensor,
+    ) -> CandleResult<Tensor> {
+        self.mlp.prepare_decode_program(program, input)
+    }
+
+    /// Applies the shared gate and merges both branches once they are ready.
+    pub(super) fn combine_shared_decode(
+        &self,
+        program: &mut crate::components::PreparedProgram,
+        input: &Tensor,
+        routed: &Tensor,
+        output: &Tensor,
+    ) -> CandleResult<Tensor> {
         match &self.gate {
             Some(gate) => program.moe_shared_combine(
                 input,
                 gate.projection.weight(),
-                &output,
+                output,
                 routed,
             ),
-            None => program.add(routed, &output),
+            None => program.add(routed, output),
         }
     }
 
@@ -110,7 +161,7 @@ impl SharedExpert {
     pub(super) fn new(
         cfg: &SharedExpertConfig,
         hidden_size: usize,
-        optimize_kernel: bool,
+        options: crate::ModelLoadOptions,
         vb: VarBuilder,
     ) -> CandleResult<Self> {
         let gate = match &cfg.gate {
@@ -130,11 +181,11 @@ impl SharedExpert {
                 hidden_size,
                 cfg.intermediate_size,
                 cfg.activation,
-                optimize_kernel,
+                options,
                 vb.pp("shared_expert"),
             )?,
             gate,
-            native_gate: optimize_kernel,
+            native_gate: options.optimize_kernel(),
         })
     }
 

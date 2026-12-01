@@ -1,10 +1,12 @@
+mod inspect;
+pub(in crate::components) use inspect::used_graph_memory;
+pub(crate) use inspect::{address, kernel_dimensions, node_types};
+
 use super::*;
-use crate::components::cuda::centered_rms_norm_cuda;
-use candle::cuda_backend::cudarc::driver::DevicePtr;
-use candle::{DType, Module, Storage, Tensor, Var};
+use crate::components::rms_norm::cuda::centered_rms_norm_cuda;
+use candle::{DType, Module, Tensor, Var};
 use candle_nn::{Linear, VarBuilder};
 use std::cell::Cell;
-use std::collections::HashMap;
 use std::path::PathBuf;
 
 pub(in crate::components) fn cuda_device() -> Device {
@@ -48,46 +50,6 @@ fn assert_exact(actual: &Tensor, expected: &Tensor) {
     }
 }
 
-pub(crate) fn address(tensor: &Tensor) -> u64 {
-    let (storage, _) = tensor.storage_and_layout();
-    let Storage::Cuda(storage) = &*storage else {
-        panic!("expected CUDA storage")
-    };
-    let stream = storage.device.cuda_stream();
-    let (pointer, _guard) = storage
-        .as_cuda_slice::<half::bf16>()
-        .unwrap()
-        .device_ptr(&stream);
-    pointer
-}
-
-/// Inspects the actual graph, rather than inferring replay from output alone.
-pub(crate) fn node_types<F>(
-    graph: &CapturedGraph<F>,
-) -> HashMap<sys::CUgraphNodeType, usize>
-where
-    F: FnMut() -> Result<()>,
-{
-    let mut count = graph.graph.node_count().unwrap();
-    let mut nodes = vec![ptr::null_mut(); count];
-    // SAFETY: The graph is live on this thread and both output buffers are sized.
-    unsafe {
-        sys::cuGraphGetNodes(graph.graph.graph, nodes.as_mut_ptr(), &mut count)
-            .result()
-            .unwrap();
-    }
-    let mut types = HashMap::new();
-    for node in nodes {
-        let mut kind = sys::CUgraphNodeType::CU_GRAPH_NODE_TYPE_EMPTY;
-        // SAFETY: Node belongs to the retained graph.
-        unsafe { sys::cuGraphNodeGetType(node, &mut kind) }
-            .result()
-            .unwrap();
-        *types.entry(kind).or_default() += 1;
-    }
-    types
-}
-
 fn project(
     input: &Tensor,
     linear: &Linear,
@@ -101,7 +63,7 @@ fn project(
             &projected,
             norm,
             1e-6,
-            tau_cuda_kernels::RmsNormVectorBytes::Bytes16,
+            tau_cuda_kernels::RmsNormVectorBytes::Auto,
         )? + residual
     } else {
         Ok(projected)
@@ -414,24 +376,6 @@ fn capture_repeated_lifecycle_keeps_graph_memory_stable() {
     );
 }
 
-/// CUDA graph-pool backing pages can remain in use after graph destruction.
-pub(in crate::components) fn used_graph_memory(device: &Device) -> u64 {
-    let stream = device.as_cuda_device().unwrap().cuda_stream();
-    stream.synchronize().unwrap();
-    let mut bytes = 0_u64;
-    // SAFETY: The context is active and the attribute writes one u64 value.
-    unsafe {
-        sys::cuDeviceGetGraphMemAttribute(
-            stream.context().cu_device(),
-            sys::CUgraphMem_attribute::CU_GRAPH_MEM_ATTR_USED_MEM_CURRENT,
-            (&mut bytes as *mut u64).cast(),
-        )
-    }
-    .result()
-    .unwrap();
-    bytes
-}
-
 #[test]
 #[ignore = "loads a projection from local Qwen3.5-4B and requires NVIDIA CUDA GPU 0"]
 fn capture_replays_qwen3_5_4b_projection_and_native_sequence() {
@@ -460,4 +404,23 @@ fn capture_replays_qwen3_5_4b_projection_and_native_sequence() {
         .unwrap();
     let norm = layer.get(hidden, "input_layernorm.weight").unwrap();
     check_replay(&device, weight, norm, 128);
+}
+#[test]
+fn decode_teardown_failure_exits_with_diagnostic() {
+    const CHILD_FLAG: &str = "TAU_TEST_DECODE_TEARDOWN_FAILURE";
+    if std::env::var_os(CHILD_FLAG).is_some() {
+        super::exit_on_decode_teardown_failure("test workspace wipe failed");
+    }
+    let module = module_path!().split_once("::").unwrap().1;
+    let test = format!("{module}::decode_teardown_failure_exits_with_diagnostic");
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", &test, "--nocapture"])
+        .env(CHILD_FLAG, "1")
+        .output()
+        .unwrap();
+    assert_eq!(child.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&child.stderr)
+            .contains("CUDA decode teardown failed: test workspace wipe failed")
+    );
 }

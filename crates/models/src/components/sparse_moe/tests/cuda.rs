@@ -60,13 +60,17 @@ fn fused_bf16_cuda_decode_matches_reference() {
     };
     let optimized = SparseMoeBlock::new(
         &config,
-        true,
+        crate::ModelLoadOptions::default()
+            .with_optimize_kernel(true)
+            .with_native_moe_prefill(true)
+            .with_native_moe_decode(true)
+            .with_moe_prefill_config(Some(Default::default())),
         VarBuilder::from_tensors(tensors.clone(), DType::BF16, &device),
     )
     .unwrap();
     let reference = SparseMoeBlock::new(
         &config,
-        false,
+        crate::ModelLoadOptions::default().with_optimize_kernel(false),
         VarBuilder::from_tensors(tensors, DType::BF16, &device),
     )
     .unwrap();

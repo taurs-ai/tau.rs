@@ -109,3 +109,30 @@ fn unavailable_process_and_driver_failures_are_not_zero_usage() {
         .contains("NVML status 3")
     );
 }
+
+/// External startup/teardown sampling must not return stale entries when a
+/// formerly occupied device becomes empty between two valid NVML queries.
+#[test]
+fn enumeration_returns_only_the_live_prefix_including_an_empty_device() {
+    let mut query = Query {
+        entries: vec![ProcessInfo {
+            pid: 7,
+            used_gpu_memory: 128,
+            ..Default::default()
+        }],
+        status: 0,
+        calls: 0,
+    };
+    let mut buffer = vec![ProcessInfo::default(); 16];
+    let device = (&mut query as *mut Query).cast();
+    assert_eq!(
+        query_processes(fake_processes, device, &mut buffer).unwrap(),
+        1
+    );
+    query.entries.clear();
+    assert_eq!(
+        query_processes(fake_processes, device, &mut buffer).unwrap(),
+        0
+    );
+    assert!(process_memory(fake_processes, device, &mut buffer, 7).is_err());
+}

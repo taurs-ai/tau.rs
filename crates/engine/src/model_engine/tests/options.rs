@@ -30,15 +30,25 @@ fn engine_options_preserve_kernel_policy_at_the_loading_boundary() {
                     .with_cuda_graph(cuda_graph)
                     .with_tracing(tracing);
                 let load = ModelLoadOptions::from(engine);
+                assert_eq!(load.fp8_prefill_kernel_override(), None);
+                assert_eq!(
+                    load.fp8_prefill_kernel(),
+                    if optimize_kernel {
+                        crate::Fp8PrefillKernel::Auto
+                    } else {
+                        crate::Fp8PrefillKernel::Baseline
+                    }
+                );
                 assert_eq!(load.optimize_kernel(), optimize_kernel);
                 assert_eq!(engine.cuda_graph(), cuda_graph);
                 assert_eq!(engine.tracing(), tracing);
-                let legacy = EngineOptions::from(load);
-                assert_eq!(legacy.optimize_kernel(), optimize_kernel);
-                assert_eq!(legacy.cuda_graph(), crate::CudaGraphMode::None);
-                assert!(!legacy.tracing());
-                assert!(!legacy.metrics());
-                assert!(!legacy.vram_metrics());
+                assert_eq!(load.moe_prefill_graph(), cuda_graph);
+                let round_trip = EngineOptions::from(load);
+                assert_eq!(round_trip.optimize_kernel(), optimize_kernel);
+                assert_eq!(round_trip.cuda_graph(), cuda_graph);
+                assert!(!round_trip.tracing());
+                assert!(!round_trip.metrics());
+                assert!(!round_trip.vram_metrics());
             }
         }
     }
@@ -58,6 +68,12 @@ fn vram_collection_is_independent_and_not_a_model_loading_option() {
 #[test]
 fn attention_geometry_survives_both_loader_conversions() {
     use crate::AttentionBlockSize;
+    let default = ModelLoadOptions::from(EngineOptions::new());
+    assert_eq!(default.attention_block_size_override(), None);
+    assert_eq!(
+        EngineOptions::from(default).attention_block_size_override(),
+        None
+    );
     for size in [
         AttentionBlockSize::Tokens32,
         AttentionBlockSize::Tokens64,
@@ -67,7 +83,12 @@ fn attention_geometry_survives_both_loader_conversions() {
         let engine = EngineOptions::new().with_attention_block_size(size);
         let load = ModelLoadOptions::from(engine);
         assert_eq!(load.attention_block_size(), size);
+        assert_eq!(load.attention_block_size_override(), Some(size));
         assert_eq!(EngineOptions::from(load).attention_block_size(), size);
+        assert_eq!(
+            EngineOptions::from(load).attention_block_size_override(),
+            Some(size)
+        );
     }
 }
 
@@ -92,5 +113,22 @@ fn engine_retains_cuda_graph_preference() {
         let engine = sequence_engine(options);
         assert_eq!(engine.options, options);
         assert_eq!(engine.options.cuda_graph(), cuda_graph);
+    }
+}
+
+/// Independent axes remain construction requests across loader round-trips.
+#[test]
+fn fp8_attention_tiles_survive_both_option_conversions() {
+    for (q, p) in [
+        (None, None),
+        (Some(128), None),
+        (None, Some(32)),
+        (Some(256), Some(128)),
+    ] {
+        let request = crate::Fp8DecodeAttentionConfig::new(q, p).unwrap();
+        let engine = EngineOptions::new().with_fp8_decode_attention(request);
+        let load = ModelLoadOptions::from(engine);
+        assert_eq!(load.fp8_decode_attention(), request);
+        assert_eq!(EngineOptions::from(load).fp8_decode_attention(), request);
     }
 }

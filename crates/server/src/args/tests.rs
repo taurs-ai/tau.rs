@@ -2,6 +2,41 @@
 
 use super::*;
 
+#[test]
+fn grouped_fp8_moe_controls_are_hidden_and_preserve_ordinary_omission() {
+    let args = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert_eq!(args.fp8_moe_config, None);
+    let load = tau_engine::ModelLoadOptions::from(args.engine_options());
+    assert_eq!(load.fp8_moe_config_override(), None);
+    assert!(!usage("tau-server").contains("--fp8-moe-"));
+    for flags in [
+        vec![
+            "--fp8-moe-prefill-kernel",
+            "grouped:32",
+            "--fp8-moe-decode-kernel",
+            "baseline",
+        ],
+        vec![
+            "--fp8-moe-prefill-kernel=grouped:32",
+            "--fp8-moe-decode-kernel=baseline",
+        ],
+    ] {
+        let args =
+            parse_args(flags.into_iter().map(String::from), "tau-server").unwrap();
+        let engine = args.engine_options();
+        let load = tau_engine::ModelLoadOptions::from(engine);
+        let expected = Fp8MoeConfig {
+            prefill: Fp8MoeKernel::Grouped32,
+            decode: Fp8MoeKernel::Reference,
+        };
+        assert_eq!(load.fp8_moe_config(), expected);
+        assert_eq!(
+            EngineOptions::from(load).fp8_moe_config_override(),
+            Some(expected)
+        );
+    }
+}
+
 /// Both public spellings carry one construction-only name; file preference is
 /// retained independently so source selection can apply file precedence.
 #[test]
@@ -28,7 +63,7 @@ fn parses_named_templates_and_compatibility_alias() {
         [
             "--chat-template-name",
             "missing",
-            "--chat-template",
+            "--chat-template-file",
             "/tmp/file.jinja",
         ]
         .into_iter()
@@ -61,23 +96,26 @@ fn named_template_selection_requires_a_model() {
 #[test]
 fn parses_chat_template_override_without_changing_runtime_options() {
     let default = parse_args(std::iter::empty(), "tau-server").unwrap();
-    assert!(default.chat_template.is_none());
+    assert!(default.chat_template_file.is_none());
+    assert!(usage("tau-server").contains("--chat-template-file PATH"));
     for raw in [
-        vec!["--chat-template", "/tmp/chat.jinja"],
-        vec!["--chat-template=/tmp/chat.jinja"],
+        vec!["--chat-template-file", "/tmp/chat.jinja"],
+        vec!["--chat-template-file=/tmp/chat.jinja"],
     ] {
         let parsed =
             parse_args(raw.into_iter().map(str::to_owned), "tau-server").unwrap();
         assert_eq!(
-            parsed.chat_template.as_deref(),
+            parsed.chat_template_file.as_deref(),
             Some(std::path::Path::new("/tmp/chat.jinja"))
         );
         assert_eq!(parsed.engine_options(), default.engine_options());
     }
     for raw in [
-        vec!["--chat-template"],
-        vec!["--chat-template="],
-        vec!["--chat-template", ""],
+        vec!["--chat-template-file"],
+        vec!["--chat-template-file="],
+        vec!["--chat-template-file", ""],
+        vec!["--chat-template", "/tmp/chat.jinja"],
+        vec!["--chat-template=/tmp/chat.jinja"],
     ] {
         assert!(parse_args(raw.into_iter().map(str::to_owned), "tau-server").is_err());
     }
@@ -165,14 +203,130 @@ fn rejects_missing_cuda_graph_value() {
 #[test]
 fn cuda_graph_help_explains_policy() {
     let help = usage("tau-server");
-    assert!(help.contains("any layer may remain eager"));
-    assert!(help.contains("Does not"));
-    assert!(help.contains("require capturing the whole forward pass"));
+    assert!(help.contains("require the within-layer graph schedule"));
+    assert!(help.contains("one complete forward graph for decode"));
+    assert!(help.contains("full prefill chunks"));
     for value in ["true", "false"] {
         let error =
             parse_args([format!("--cuda-graph={value}")].into_iter(), "tau-server")
                 .unwrap_err();
         assert!(error.contains("replace false with none and true with layer"));
+    }
+}
+
+#[test]
+fn public_help_omits_kernel_tuning_flags() {
+    let help = usage("tau-server");
+    for flag in [
+        "--optimize-kernel",
+        "--gdn-prefill-warps",
+        "--attention-block-size",
+        "--moe-decode-config",
+        "--moe-decode-down-config",
+        "--moe-prefill-config",
+        "--moe-prefill-down-config",
+        "--prefill-chunk-size",
+    ] {
+        assert!(!help.contains(flag), "{flag} must be hidden");
+    }
+}
+
+#[test]
+fn native_gdn_prefill_is_hidden_and_requires_opt_in() {
+    assert!(!usage("tau-server").contains("--native-gdn-prefill"));
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert!(!defaults.engine_options().native_gdn_prefill());
+
+    let flags = ["--native-gdn-prefill", "--prefill-chunk-size", "256"];
+    let parsed = parse_args(flags.into_iter().map(String::from), "tau-server").unwrap();
+    let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+    assert!(load.native_gdn_prefill());
+}
+
+#[test]
+fn fused_prefill_attention_is_hidden_and_preserves_other_optimized_kernels() {
+    let flag = "--fused-prefill-attention";
+    assert!(!usage("tau-server").contains(flag));
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    let load = tau_engine::ModelLoadOptions::from(defaults.engine_options());
+    assert!(load.fused_bf16_prefill_attention());
+
+    for enabled in [true, false] {
+        for args in [
+            vec![String::from(flag), enabled.to_string()],
+            vec![format!("{flag}={enabled}")],
+        ] {
+            let parsed = parse_args(args.into_iter(), "tau-server").unwrap();
+            let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+            assert_eq!(load.fused_bf16_prefill_attention(), enabled);
+            assert!(load.optimize_kernel());
+            assert_eq!(
+                tau_engine::EngineOptions::from(load).fused_bf16_prefill_attention(),
+                enabled
+            );
+        }
+    }
+    for args in [
+        vec![String::from(flag)],
+        vec![String::from(flag), String::from("off")],
+        vec![format!("{flag}=")],
+        vec![String::from("--nofused-prefill-attention")],
+    ] {
+        assert!(parse_args(args.into_iter(), "tau-server").is_err());
+    }
+}
+
+#[test]
+fn paged_dense_prefill_attention_is_default_with_a_hidden_linear_reference() {
+    let flag = "--paged-dense-prefill-attention";
+    assert!(!usage("tau-server").contains(flag));
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert!(defaults.engine_options().paged_dense_prefill_attention());
+
+    for enabled in [true, false] {
+        for args in [
+            vec![String::from(flag), enabled.to_string()],
+            vec![format!("{flag}={enabled}")],
+        ] {
+            let parsed = parse_args(args.into_iter(), "tau-server").unwrap();
+            let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+            assert_eq!(load.paged_dense_prefill_attention(), enabled);
+            assert!(load.fused_bf16_prefill_attention());
+            assert_eq!(
+                tau_engine::EngineOptions::from(load).paged_dense_prefill_attention(),
+                enabled
+            );
+        }
+    }
+    for args in [vec![String::from(flag)], vec![format!("{flag}=off")]] {
+        assert!(parse_args(args.into_iter(), "tau-server").is_err());
+    }
+}
+
+#[test]
+fn shared_prefill_tile_is_hidden_and_defaults_to_single_head_staging() {
+    let flag = "--shared-prefill-tile";
+    assert!(!usage("tau-server").contains(flag));
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert!(!defaults.engine_options().shared_prefill_tile());
+
+    for enabled in [false, true] {
+        for args in [
+            vec![format!("{flag}={enabled}")],
+            vec![String::from(flag), enabled.to_string()],
+        ] {
+            let parsed = parse_args(args.into_iter(), "tau-server").unwrap();
+            let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+            assert_eq!(load.shared_prefill_tile(), enabled);
+            assert!(load.fused_bf16_prefill_attention());
+            assert_eq!(
+                tau_engine::EngineOptions::from(load).shared_prefill_tile(),
+                enabled
+            );
+        }
+    }
+    for args in [vec![String::from(flag)], vec![format!("{flag}=on")]] {
+        assert!(parse_args(args.into_iter(), "tau-server").is_err());
     }
 }
 
@@ -212,11 +366,36 @@ fn parses_positive_prefill_chunk_sizes() {
 }
 
 #[test]
+fn parses_independent_serving_token_limits() {
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert_eq!(defaults.context_length, None);
+    assert_eq!(defaults.max_total_tokens, None);
+    let parsed = parse_args(
+        ["--context-length", "16384", "--max-total-tokens=24576"]
+            .into_iter()
+            .map(str::to_owned),
+        "tau-server",
+    )
+    .unwrap();
+    assert_eq!(parsed.context_length, Some(16_384));
+    assert_eq!(parsed.max_total_tokens, Some(24_576));
+    for flag in ["--context-length", "--max-total-tokens"] {
+        let error =
+            parse_args([format!("{flag}=0")].into_iter(), "tau-server").unwrap_err();
+        assert!(error.contains(flag) && error.contains("positive integer"));
+    }
+}
+
+#[test]
 fn attention_block_size_is_independent_of_prefill_and_rejects_invalid_values() {
     let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
     assert_eq!(
         defaults.engine_options().attention_block_size().tokens(),
         64
+    );
+    assert_eq!(
+        defaults.engine_options().attention_block_size_override(),
+        None
     );
     for size in [32, 64, 128, 256] {
         for raw in [
@@ -229,6 +408,10 @@ fn attention_block_size_is_independent_of_prefill_and_rejects_invalid_values() {
                 .unwrap()
                 .engine_options();
             assert_eq!(options.attention_block_size().tokens(), size);
+            assert_eq!(
+                options.attention_block_size_override().unwrap().tokens(),
+                size
+            );
             assert_eq!(options.prefill_chunk_size(), 512);
         }
     }
@@ -368,7 +551,7 @@ fn rejects_underscore_optimize_kernel_alias() {
         "tau-server",
     )
     .unwrap_err();
-    assert!(error.contains("--optimize-kernel"));
+    assert!(error.contains("Usage: tau-server"));
 }
 
 /// Rejects optimize-kernel values other than explicit booleans.
@@ -430,10 +613,12 @@ fn parses_independent_decode_profiles_through_model_construction() {
             "tiled:64,128,4,2",
             "--moe-decode-down-config",
             "baseline",
+            "--native-moe-decode",
         ],
         vec![
             "--moe-decode-config=tiled:64,128,4,2",
             "--moe-decode-down-config=baseline",
+            "--native-moe-decode",
         ],
     ] {
         let args =
@@ -446,9 +631,12 @@ fn parses_independent_decode_profiles_through_model_construction() {
         assert_eq!(EngineOptions::from(load).moe_decode_config(), Some(config));
     }
     let args = parse_args(
-        ["--moe-decode-down-config=tiled:32,64,2,1"]
-            .into_iter()
-            .map(str::to_owned),
+        [
+            "--moe-decode-down-config=tiled:32,64,2,1",
+            "--native-moe-decode",
+        ]
+        .into_iter()
+        .map(str::to_owned),
         "tau-server",
     )
     .unwrap();
@@ -479,6 +667,7 @@ fn preserves_auto_decode_options_through_engine_and_loader_options() {
         [
             "--moe-decode-config=auto:32,64,8,2",
             "--moe-decode-down-config=baseline",
+            "--native-moe-decode",
         ]
         .into_iter()
         .map(str::to_owned),
@@ -499,6 +688,262 @@ fn preserves_auto_decode_options_through_engine_and_loader_options() {
         assert!(
             parse_args(
                 [format!("--moe-decode-config={value}")].into_iter(),
+                "tau-server"
+            )
+            .is_err()
+        );
+    }
+}
+/// The hidden tuning override retains both CLI spellings and the typed profile
+/// through engine/loader conversion. Normal help omits implementation tiles;
+/// unknown tiles still fail instead of silently choosing a different recipe.
+#[test]
+fn accepts_hidden_fp8_prefill_kernel_and_preserves_loader_policy() {
+    assert!(!usage("tau-server").contains("--fp8-prefill-kernel"));
+    for argv in [
+        vec!["--fp8-prefill-kernel", "tiled:32,128"],
+        vec!["--fp8-prefill-kernel=tiled:32,128"],
+    ] {
+        let parsed =
+            parse_args(argv.into_iter().map(String::from), "tau-server").unwrap();
+        let engine = parsed.engine_options();
+        let load = tau_engine::ModelLoadOptions::from(engine);
+        assert_eq!(
+            load.fp8_prefill_kernel(),
+            tau_engine::Fp8PrefillKernel::Tiled32x128
+        );
+        assert_eq!(
+            EngineOptions::from(load).fp8_prefill_kernel(),
+            engine.fp8_prefill_kernel()
+        );
+    }
+    assert!(
+        parse_args(
+            ["--fp8-prefill-kernel=tiled:64,128".to_owned()].into_iter(),
+            "tau-server"
+        )
+        .is_err()
+    );
+}
+
+/// Omission selects the measured default without manufacturing an FP8-only
+/// override for CPU/BF16 or loopback startup. Explicit baseline remains distinct.
+#[test]
+fn omitted_fp8_prefill_uses_measured_default_and_preserves_explicit_controls() {
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert_eq!(defaults.fp8_prefill_kernel, None);
+    let engine = defaults.engine_options();
+    let load = tau_engine::ModelLoadOptions::from(engine);
+    assert_eq!(load.fp8_prefill_kernel_override(), None);
+    assert_eq!(
+        load.fp8_prefill_kernel(),
+        tau_engine::Fp8PrefillKernel::Auto
+    );
+    assert_eq!(
+        EngineOptions::from(load).fp8_prefill_kernel_override(),
+        None
+    );
+    for (flags, expected) in [
+        (
+            vec!["--fp8-prefill-kernel", "baseline"],
+            tau_engine::Fp8PrefillKernel::Baseline,
+        ),
+        (
+            vec!["--optimize-kernel", "false"],
+            tau_engine::Fp8PrefillKernel::Baseline,
+        ),
+    ] {
+        let parsed =
+            parse_args(flags.into_iter().map(String::from), "tau-server").unwrap();
+        let engine = parsed.engine_options();
+        let load = tau_engine::ModelLoadOptions::from(engine);
+        assert_eq!(engine.fp8_prefill_kernel(), expected);
+        assert_eq!(load.fp8_prefill_kernel(), expected);
+        assert_eq!(
+            EngineOptions::from(load).fp8_prefill_kernel_override(),
+            engine.fp8_prefill_kernel_override()
+        );
+    }
+}
+/// Hidden decode controls must survive conversion without leaking FP8-only
+/// validation into default CPU/BF16/loopback startup.
+#[test]
+fn hidden_fp8_decode_policy_preserves_omission_and_explicit_baseline() {
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert_eq!(defaults.fp8_decode_kernel, None);
+    let load = tau_engine::ModelLoadOptions::from(defaults.engine_options());
+    assert_eq!(load.fp8_decode_kernel_override(), None);
+    assert_eq!(load.fp8_decode_kernel(), tau_engine::Fp8DecodeKernel::Auto);
+    assert!(!usage("tau-server").contains("--fp8-decode-kernel"));
+    for flags in [
+        vec!["--fp8-decode-kernel", "baseline"],
+        vec!["--fp8-decode-kernel=baseline"],
+    ] {
+        let parsed =
+            parse_args(flags.into_iter().map(String::from), "tau-server").unwrap();
+        let engine = parsed.engine_options();
+        let load = tau_engine::ModelLoadOptions::from(engine);
+        assert_eq!(
+            load.fp8_decode_kernel_override(),
+            Some(tau_engine::Fp8DecodeKernel::Baseline)
+        );
+        assert_eq!(
+            EngineOptions::from(load).fp8_decode_kernel_override(),
+            engine.fp8_decode_kernel_override()
+        );
+    }
+    let disabled = parse_args(
+        ["--optimize-kernel=false".to_owned()].into_iter(),
+        "tau-server",
+    )
+    .unwrap();
+    assert_eq!(
+        disabled.engine_options().fp8_decode_kernel(),
+        tau_engine::Fp8DecodeKernel::Baseline
+    );
+}
+
+/// Native decode is a hidden opt-in and reaches the model loader unchanged.
+#[test]
+fn native_decode_attention_is_a_hidden_reference() {
+    let flag = "--native-decode-attention";
+    assert!(!usage("tau-server").contains(flag));
+    let default = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert!(!default.engine_options().native_decode_attention());
+    let parsed = parse_args([String::from(flag)].into_iter(), "tau-server").unwrap();
+    let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+    assert!(load.native_decode_attention());
+    assert!(EngineOptions::from(load).native_decode_attention());
+}
+
+#[test]
+fn native_moe_decode_is_a_hidden_control_independent_of_prefill() {
+    let flag = "--native-moe-decode";
+    assert!(!usage("tau-server").contains(flag));
+    let default = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert!(
+        !tau_engine::ModelLoadOptions::from(default.engine_options())
+            .native_moe_decode()
+    );
+
+    let parsed = parse_args([String::from(flag)].into_iter(), "tau-server").unwrap();
+    let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+    assert!(load.native_moe_decode());
+    assert!(!load.native_moe_prefill());
+    assert!(
+        tau_engine::ModelLoadOptions::from(EngineOptions::from(load))
+            .native_moe_decode()
+    );
+    assert!(
+        parse_args(
+            [String::from("--moe-decode-config=baseline")].into_iter(),
+            "tau-server",
+        )
+        .unwrap_err()
+        .contains(flag)
+    );
+}
+
+/// Hidden independent tiles survive both CLI forms and both option conversions.
+/// Auto remains omission-equivalent; invalid sizes fail before any device setup.
+#[test]
+fn hidden_fp8_attention_tiles_preserve_defaults_and_exact_overrides() {
+    for flag in [
+        "--fp8-decode-attention-qk-tile",
+        "--fp8-decode-attention-pv-tile",
+    ] {
+        assert!(!usage("tau-server").contains(flag));
+    }
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert_eq!(
+        defaults.fp8_decode_attention,
+        Fp8DecodeAttentionConfig::default()
+    );
+    for raw in [
+        vec![
+            "--fp8-decode-attention-qk-tile",
+            "256",
+            "--fp8-decode-attention-pv-tile",
+            "128",
+        ],
+        vec![
+            "--fp8-decode-attention-qk-tile=256",
+            "--fp8-decode-attention-pv-tile=128",
+        ],
+    ] {
+        let parsed =
+            parse_args(raw.into_iter().map(String::from), "tau-server").unwrap();
+        let load = tau_engine::ModelLoadOptions::from(parsed.engine_options());
+        assert_eq!(load.fp8_decode_attention().qk_tile(), Some(256));
+        assert_eq!(load.fp8_decode_attention().pv_tile(), Some(128));
+        assert_eq!(
+            EngineOptions::from(load).fp8_decode_attention(),
+            parsed.fp8_decode_attention
+        );
+    }
+    for raw in [
+        vec!["--fp8-decode-attention-qk-tile=128"],
+        vec!["--fp8-decode-attention-pv-tile=32"],
+        vec!["--fp8-decode-attention-pv-tile=auto"],
+    ] {
+        let parsed =
+            parse_args(raw.into_iter().map(String::from), "tau-server").unwrap();
+        assert_eq!(
+            parsed.engine_options().fp8_decode_attention(),
+            parsed.fp8_decode_attention
+        );
+    }
+    for raw in [
+        vec!["--fp8-decode-attention-qk-tile"],
+        vec!["--fp8-decode-attention-qk-tile=0"],
+        vec!["--fp8-decode-attention-qk-tile=31"],
+        vec!["--fp8-decode-attention-pv-tile=256"],
+        vec!["--fp8-decode-attention-pv-tile="],
+    ] {
+        assert!(parse_args(raw.into_iter().map(String::from), "tau-server").is_err());
+    }
+    let explicit = parse_args(
+        ["--fp8-decode-attention-qk-tile=128".to_owned()].into_iter(),
+        "tau-server",
+    )
+    .unwrap();
+    assert!(
+        crate::load_engine(&explicit)
+            .err()
+            .unwrap()
+            .contains("requires --model")
+    );
+}
+#[test]
+fn gdn_warp_option_preserves_exact_auto_and_omitted_loader_requests() {
+    use tau_engine::GdnPrefillWarps;
+    for value in ["auto", "1", "2", "4", "8"] {
+        for form in [
+            vec![format!("--gdn-prefill-warps={value}")],
+            vec!["--gdn-prefill-warps".to_owned(), value.to_owned()],
+        ] {
+            let parsed = parse_args(form.into_iter(), "tau-server").unwrap();
+            let expected = value.parse::<GdnPrefillWarps>().unwrap();
+            assert_eq!(parsed.gdn_prefill_warps, Some(expected));
+            let engine = parsed.engine_options();
+            let load = tau_engine::ModelLoadOptions::from(engine);
+            assert_eq!(load.gdn_prefill_warps_override(), Some(expected));
+            assert_eq!(
+                EngineOptions::from(load).gdn_prefill_warps_override(),
+                Some(expected)
+            );
+        }
+    }
+    let defaults = parse_args(std::iter::empty(), "tau-server").unwrap();
+    assert_eq!(defaults.engine_options().gdn_prefill_warps_override(), None);
+    assert_eq!(
+        defaults.engine_options().gdn_prefill_warps(),
+        GdnPrefillWarps::Auto
+    );
+    for value in ["0", "3", "16", "AUTO", ""] {
+        assert!(
+            parse_args(
+                [format!("--gdn-prefill-warps={value}")].into_iter(),
                 "tau-server"
             )
             .is_err()

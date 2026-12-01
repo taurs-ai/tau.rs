@@ -119,6 +119,41 @@ fn serialize(
         let (shape, data) = values(observed.remove(captured).expect(captured));
         add(name, shape, &data);
     }
+    if let Some(headers) = observed.remove("fp8-moe-grouped-headers") {
+        let (shape, headers) = values(headers);
+        add("fp8_grouped_headers", shape, &headers);
+        for (name, captured) in [
+            ("dispatch_slots", "dispatch-slots"),
+            ("dispatch_experts", "dispatch-experts"),
+            ("gate_up", "gate_up"),
+            ("activation", "activation"),
+            ("weighted_down", "weighted_down"),
+            ("fp8_grouped_coverage", "coverage"),
+        ] {
+            let (shape, data) = values(
+                observed
+                    .remove(&format!("fp8-moe-grouped-{captured}"))
+                    .unwrap(),
+            );
+            add(name, shape, &data);
+        }
+        let profiles = headers
+            .chunks_exact(7)
+            .map(|r| vec![16, r[4] as i32, 128, 4, 1])
+            .collect::<Vec<_>>();
+        let padded = stages["dispatch_slots"]["shape"][0].as_u64().unwrap() as usize;
+        return Observed {
+            expert_assignments: entry.tokens * 8,
+            dispatch_block_size: 16,
+            dispatch_padded: padded,
+            native_prefill_executed: true,
+            executed_kernel_config: Some(serde_json::json!({
+                "gate_up":profiles[0],"down":profiles[1],"storage":"fp8"})),
+            entry,
+            stages,
+            observation_exact: true,
+        };
+    }
     if observed.remove("grouped-executed").is_some() {
         let (shape, slots) = values(observed.remove("grouped-dispatch-slots").unwrap());
         add("dispatch_slots", shape, &slots);
@@ -153,6 +188,7 @@ fn serialize(
         ("weighted_down", (2048, vec![0f32; entry.tokens * 8 * 2048])),
     ]);
     let mut visited = vec![false; ids.len()];
+    let mut fp8_receipts = Vec::new();
     for expert in 0..256 {
         let Some(tokens) = observed.remove(&format!("expert-{expert}-tokens")) else {
             continue;
@@ -169,6 +205,16 @@ fn serialize(
             group_slots.push(slot);
             slots.push(slot as f32);
             experts.push(expert as f32);
+        }
+        if let Some(receipts) =
+            observed.remove(&format!("expert-{expert}-fp8-receipts"))
+        {
+            let (shape, values) = values(receipts);
+            assert_eq!(shape, [2, 6]);
+            for row in values.chunks_exact(6) {
+                fp8_receipts.push(expert as f32);
+                fp8_receipts.extend_from_slice(row);
+            }
         }
         for (stage, (width, output)) in &mut canonical {
             let (_, data) = values(
@@ -191,6 +237,13 @@ fn serialize(
     for (name, (width, output)) in canonical {
         add(name, vec![entry.tokens, 8, width], &output);
     }
+    if !fp8_receipts.is_empty() {
+        add(
+            "fp8_receipts",
+            vec![fp8_receipts.len() / 7, 7],
+            &fp8_receipts,
+        );
+    }
     add("dispatch_slots", vec![slots.len()], &slots);
     add("dispatch_experts", vec![experts.len()], &experts);
     Observed {
@@ -207,9 +260,11 @@ fn serialize(
 
 /// Share checkpoint validation, mappings and private stream ownership between
 /// the immutable SGLang corpus replay and the bounded configuration sweep.
-fn load_fixture(root: &Path) -> (Device, SparseMoeConfig, VarBuilder<'static>) {
+pub(super) fn load_fixture(
+    root: &Path,
+) -> (Device, SparseMoeConfig, VarBuilder<'static>) {
     let metadata = crate::load_model_config(root).unwrap();
-    let cfg = crate::qwen3_5_moe::load_qwen3_5_moe_config(
+    let cfg = crate::architectures::qwen3_5_moe::load_qwen3_5_moe_config(
         root,
         &metadata.architecture,
         &metadata.model_type,
@@ -252,11 +307,26 @@ fn capture_sglang_prefill_blocks() {
     let output = PathBuf::from(std::env::var("TAU_MOE_PREFILL_OUTPUT").unwrap());
     fs::create_dir(&output).unwrap();
     let (device, cfg, vb) = load_fixture(&root);
+    let metadata = crate::load_model_config(&root).unwrap();
+    let dtype = if metadata.quantization.is_some() {
+        crate::ModelDType::FP8
+    } else {
+        crate::ModelDType::BF16
+    };
+    let options = crate::ModelLoadOptions::default()
+        .with_model_dtype(dtype)
+        .with_native_moe_prefill(dtype == crate::ModelDType::BF16)
+        .with_native_moe_decode(dtype == crate::ModelDType::BF16);
     let mut results = BTreeMap::new();
-    for layer in 0..4 {
+    let layers = workload
+        .entries
+        .iter()
+        .map(|entry| entry.layer)
+        .collect::<std::collections::BTreeSet<_>>();
+    for layer in layers {
         let mut block = SparseMoeBlock::new(
             &cfg,
-            true,
+            options,
             vb.pp(format!("model.language_model.layers.{layer}.mlp")),
         )
         .unwrap();
@@ -297,7 +367,7 @@ fn capture_sglang_prefill_blocks() {
                 .as_ref()
                 .map_or(0, MoePrefillRunner::calls);
             let observed_output = forward().unwrap();
-            if backend == "grouped" {
+            if backend == "grouped" && !options.fp8_weights() {
                 assert_eq!(
                     block.prefill_runner.as_ref().unwrap().calls(),
                     before + 1,
@@ -305,6 +375,12 @@ fn capture_sglang_prefill_blocks() {
                 );
             }
             let observed = capture::finish();
+            if backend == "grouped" && options.fp8_weights() {
+                assert!(
+                    observed.contains_key("fp8-moe-grouped-headers"),
+                    "requested grouped FP8 prefill did not execute"
+                );
+            }
             capture::begin(router);
             capture::pause();
             let replay = forward().unwrap();

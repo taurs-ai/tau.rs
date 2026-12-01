@@ -5,9 +5,17 @@
 //! modulates its normalized output with an activation supplied by the caller. Both
 //! variants calculate normalization in FP32 before restoring the input dtype.
 
+pub(super) mod cuda;
+mod gated;
+mod residual;
+
 use candle::{D, DType, Module, Result as CandleResult, Tensor};
-use candle_nn::{Activation, VarBuilder};
+use candle_nn::VarBuilder;
+pub(crate) use gated::GatedRmsNorm;
 use tau_cuda_kernels::RmsNormVectorBytes;
+
+#[cfg(test)]
+mod residual_precision_tests;
 
 /// RMSNorm whose learned scale is stored as an offset from one.
 #[derive(Debug, Clone)]
@@ -19,6 +27,77 @@ pub(crate) struct CenteredRmsNorm {
 }
 
 impl CenteredRmsNorm {
+    /// Records prepared FP8 attention's Q normalization. A packed D256 Q/gate
+    /// slice can use the strided kernel with the reference FP32 arithmetic.
+    /// Contiguous views use the native contiguous normalization.
+    pub(crate) fn prepare_prefill_query(
+        &self,
+        program: &mut super::PreparedProgram,
+        input: &Tensor,
+    ) -> CandleResult<Tensor> {
+        if self.optimize_kernel
+            && let Some(output) =
+                program.strided_prefill_q_norm(input, &self.weight, self.eps)?
+        {
+            return Ok(output);
+        }
+        self.prepare_prefill(program, input)
+    }
+
+    /// Runs the packed Q RMSNorm during ordinary BF16 eager prefill.
+    /// Use the same FP32 arithmetic as the strided fallback and store the
+    /// resulting BF16 query directly for rotary. Unsupported shapes keep
+    /// the normal eager dispatch.
+    pub(crate) fn forward_bf16_prefill_query(
+        &self,
+        query: &Tensor,
+    ) -> CandleResult<Tensor> {
+        if self.optimize_kernel
+            && query.device().is_cuda()
+            && query.dtype() == DType::BF16
+        {
+            let resources = super::ProgramResources::for_execution(query.device())?;
+            let mut program = super::PreparedProgram::with_resources(resources);
+            let output = self.prepare_prefill_query(&mut program, query)?;
+            program.run()?;
+            return Ok(output);
+        }
+        self.forward(query)
+    }
+
+    /// Registers the same native or reference normalization used by this site.
+    /// Strided packed queries keep the eager FP32 reduction and scalar sequence;
+    /// making them contiguous before selection would change the arithmetic.
+    pub(crate) fn prepare_prefill(
+        &self,
+        program: &mut super::PreparedProgram,
+        input: &Tensor,
+    ) -> CandleResult<Tensor> {
+        if self.optimize_kernel
+            && cuda::supports_centered_rms_norm(input, &self.weight, self.eps)
+        {
+            return program.norm(input, &self.weight, self.eps);
+        }
+        if self.optimize_kernel && input.device().is_cuda() {
+            candle::bail!(
+                "optimized CUDA prefill RMSNorm requires supported operands; select --optimize-kernel false for reference math"
+            );
+        }
+        let x = program.cast(input, DType::F32)?;
+        let sq = program.unary("usqr", &x)?;
+        let sum = program.sum_last(&sq)?;
+        let variance =
+            program.affine(&sum, 1.0 / (*input.dims().last().unwrap() as f64), 0.)?;
+        let variance = program.affine(&variance, 1., self.eps)?;
+        let root = program.unary("usqrt", &variance)?;
+        let inv = program.unary("urecip", &root)?;
+        let normalized = program.binary("bmul", &x, &inv)?;
+        let weight = program.cast(&self.weight, DType::F32)?;
+        let weight = program.affine(&weight, 1., 1.)?;
+        let scaled = program.binary("bmul", &normalized, &weight)?;
+        program.cast(&scaled, input.dtype())
+    }
+
     /// Borrows immutable normalization assets for a fused prepared operation.
     pub(super) fn prepared_parameters(&self) -> (&Tensor, f64) {
         (&self.weight, self.eps)
@@ -28,49 +107,10 @@ impl CenteredRmsNorm {
     /// a fixed output slot for the existing native centered RMSNorm kernel.
     pub(crate) fn prepare_decode_program(
         &self,
-        program: &mut super::DecodeProgram,
+        program: &mut super::PreparedProgram,
         input: &Tensor,
     ) -> CandleResult<Tensor> {
         program.norm(input, &self.weight, self.eps)
-    }
-
-    /// Returns the rounded residual sum and its normalized value without changing
-    /// either input. The decoder still needs the sum after the feed-forward block.
-    pub(crate) fn add_residual_and_normalize(
-        &self,
-        residual: &Tensor,
-        branch: &Tensor,
-    ) -> CandleResult<(Tensor, Tensor)> {
-        if self.optimize_kernel
-            && super::cuda::supports_fused_residual_rms_norm(
-                residual,
-                branch,
-                &self.weight,
-                self.eps,
-            )
-        {
-            return super::cuda::fused_residual_rms_norm_cuda(
-                residual,
-                branch,
-                &self.weight,
-                self.eps,
-                self.preferred_vector_bytes,
-            );
-        }
-        self.add_residual_and_normalize_unfused(residual, branch)
-    }
-
-    /// Retains the pre-fusion two-operation path for fallback and A/B checks.
-    /// With optimized kernels enabled this still uses the current native norm;
-    /// with them disabled both operations use Candle.
-    pub(crate) fn add_residual_and_normalize_unfused(
-        &self,
-        residual: &Tensor,
-        branch: &Tensor,
-    ) -> CandleResult<(Tensor, Tensor)> {
-        let sum = (residual + branch)?;
-        let normalized = self.forward(&sum)?;
-        Ok((sum, normalized))
     }
 
     /// Loads the learned zero-centered scale for one normalization site.
@@ -109,9 +149,10 @@ impl Module for CenteredRmsNorm {
     /// Normalizes the last dimension in FP32, then applies `1 + weight`.
     fn forward(&self, xs: &Tensor) -> CandleResult<Tensor> {
         if self.optimize_kernel
-            && super::cuda::supports_centered_rms_norm(xs, &self.weight, self.eps)
+            && cuda::supports_centered_rms_norm(xs, &self.weight, self.eps)
         {
-            return super::cuda::centered_rms_norm_cuda(
+            // Call into CUDA kernel to compute RMS norm.
+            return cuda::centered_rms_norm_cuda(
                 xs,
                 &self.weight,
                 self.eps,
@@ -119,23 +160,22 @@ impl Module for CenteredRmsNorm {
             );
         }
 
+        if self.optimize_kernel && xs.device().is_cuda() {
+            candle::bail!(
+                "optimized CUDA centered RMSNorm requires supported operands; select --optimize-kernel false for reference math"
+            );
+        }
         centered_rms_norm_reference(xs, &self.weight, self.eps)
     }
 }
 
-/// Resolve the portable CUDA policy once while constructing each norm layer.
-/// B200/SM100 and RTX/SM120 both support 16-byte accesses; no unmeasured GPU-name
-/// heuristic or startup timing probe is needed. A measured device-specific policy
-/// can replace this preference later without changing the operator's interface.
+/// Regular calls select a compiled memory-access width from their actual layout.
 fn preferred_vector_bytes(weight: &Tensor) -> RmsNormVectorBytes {
-    if !weight.device().is_cuda() || !matches!(weight.dtype(), DType::F32 | DType::BF16)
-    {
-        return RmsNormVectorBytes::Scalar;
+    if weight.device().is_cuda() {
+        RmsNormVectorBytes::Auto
+    } else {
+        RmsNormVectorBytes::Scalar
     }
-    let row_bytes = weight
-        .elem_count()
-        .checked_mul(weight.dtype().size_in_bytes());
-    RmsNormVectorBytes::for_row_stride(row_bytes.unwrap_or(0))
 }
 
 /// Candle implementation retained for unsupported native contracts and A/B tests.
@@ -150,57 +190,6 @@ fn centered_rms_norm_reference(
     normalized.broadcast_mul(&weight)?.to_dtype(dtype)
 }
 
-/// RMSNorm whose output is modulated by a separately supplied learned gate.
-#[derive(Debug, Clone)]
-pub(crate) struct GatedRmsNorm {
-    weight: Tensor,
-    eps: f64,
-}
-
-impl GatedRmsNorm {
-    /// Builds the layer from an already-loaded weight shared with a CUDA runner.
-    pub(crate) fn from_weight(weight: Tensor, eps: f64) -> Self {
-        Self { weight, eps }
-    }
-
-    /// Exposes the loaded scale to precision-preservation tests.
-    #[cfg(test)]
-    pub(crate) fn weight(&self) -> &Tensor {
-        &self.weight
-    }
-
-    /// Prefill readout stays FP32 until the required BF16 rounding inside norm.
-    pub(crate) fn forward_prefill(
-        &self,
-        xs: &Tensor,
-        gate: &Tensor,
-        activation: &Activation,
-        optimize: bool,
-    ) -> CandleResult<Tensor> {
-        if optimize
-            && *activation == Activation::Silu
-            && super::cuda::supports_prefill_norm(xs, gate, &self.weight, self.eps)
-        {
-            return super::cuda::prefill_norm_cuda(xs, gate, &self.weight, self.eps);
-        }
-        self.forward(&xs.to_dtype(gate.dtype())?, gate, activation)
-    }
-
-    /// Normalizes the input and modulates it with an activated gate.
-    pub(crate) fn forward(
-        &self,
-        xs: &Tensor,
-        gate: &Tensor,
-        activation: &Activation,
-    ) -> CandleResult<Tensor> {
-        let dtype = xs.dtype();
-        let normalized = normalize_in_f32(xs, self.eps)?
-            .broadcast_mul(&self.weight.to_dtype(DType::F32)?)?;
-        let gate = gate.to_dtype(DType::F32)?.apply(activation)?;
-        normalized.broadcast_mul(&gate)?.to_dtype(dtype)
-    }
-}
-
 /// Divides each vector by its root-mean-square magnitude using FP32 arithmetic.
 fn normalize_in_f32(xs: &Tensor, eps: f64) -> CandleResult<Tensor> {
     let xs = xs.to_dtype(DType::F32)?;
@@ -210,32 +199,4 @@ fn normalize_in_f32(xs: &Tensor, eps: f64) -> CandleResult<Tensor> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use candle::Device;
-    use std::collections::HashMap;
-
-    /// Loading resolves the policy before any forward/capture, without timing GPU
-    /// work. CPU/reference execution does not need a CUDA vector preference.
-    #[test]
-    fn vector_policy_is_resolved_during_layer_construction() {
-        for device in [Device::Cpu, Device::new_cuda(0).unwrap()] {
-            for size in [1, 2, 3, 4, 256, 2560, 5120] {
-                let weight = Tensor::zeros(size, DType::F32, &device).unwrap();
-                let vb = VarBuilder::from_tensors(
-                    HashMap::from([("weight".to_owned(), weight)]),
-                    DType::F32,
-                    &device,
-                );
-                let layer = CenteredRmsNorm::new(size, 1e-6, true, vb).unwrap();
-                let expected = if device.is_cuda() {
-                    RmsNormVectorBytes::for_row_stride(size * 4)
-                } else {
-                    RmsNormVectorBytes::Scalar
-                };
-                assert_eq!(layer.preferred_vector_bytes, expected);
-                assert_eq!(layer.clone().preferred_vector_bytes, expected);
-            }
-        }
-    }
-}
+mod tests;

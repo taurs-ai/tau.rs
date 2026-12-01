@@ -3,7 +3,7 @@
 use super::*;
 
 #[test]
-fn graph_policy_violations_abort_and_reset_without_tracing() {
+fn traced_graph_policy_violations_abort_and_reset() {
     use crate::CudaGraphMode::{Full, Layer, None};
     use crate::model::CudaGraphStats;
     for (mode, activity, allowed) in [
@@ -34,12 +34,27 @@ fn graph_policy_violations_abort_and_reset_without_tracing() {
         (Layer, CudaGraphStats::default(), true),
         (Full, CudaGraphStats::default(), true),
     ] {
-        let mut engine = sequence_engine(EngineOptions::new().with_cuda_graph(mode));
+        let mut engine = sequence_engine(
+            EngineOptions::new()
+                .with_cuda_graph(mode)
+                .with_tracing(true),
+        );
         engine.model.graph_activity = activity;
         let result = engine.generate_from_prompt("hello", 1);
-        assert_eq!(result.is_ok(), allowed);
-        assert_eq!(engine.model.resets, 2);
-        assert_eq!(engine.model.calls.len(), 1, "must not retry eagerly");
+        if mode.is_enabled() {
+            assert!(
+                result
+                    .unwrap_err()
+                    .to_string()
+                    .contains("unsupported_device")
+            );
+            assert!(engine.model.calls.is_empty());
+            assert_eq!(engine.model.resets, 0);
+        } else {
+            assert_eq!(result.is_ok(), allowed);
+            assert_eq!(engine.model.resets, 2);
+            assert_eq!(engine.model.calls.len(), 1, "must not retry eagerly");
+        }
     }
 }
 
@@ -58,6 +73,7 @@ fn token_generation_owns_cleanup_without_an_engine() {
         config: &generation_config,
         prefill_chunk_size,
         cuda_graph: crate::CudaGraphMode::None,
+        cache_token_limit: None,
     };
     let mut metrics = InferenceMetrics::default();
     let mut sampler = crate::generation::GpuGreedy::default();
@@ -128,9 +144,7 @@ fn token_generation_owns_cleanup_without_an_engine() {
 #[test]
 fn explicit_decode_phase_respects_prefill_eos_and_token_limit() {
     for tracing in [false, true] {
-        let options = EngineOptions::new()
-            .with_cuda_graph(crate::CudaGraphMode::Layer)
-            .with_tracing(tracing);
+        let options = EngineOptions::new().with_tracing(tracing);
         let mut engine = sequence_engine(options);
         engine.generate_from_prompt("hello", 1).unwrap();
         assert_eq!(engine.model.calls, [0]);
@@ -158,6 +172,16 @@ fn tracing_preserves_generation_and_cache_reset() {
                         .with_metrics(metrics)
                         .with_vram_metrics(vram),
                 );
+                if vram {
+                    let error = traced.generate_from_prompt("hello", 4).unwrap_err();
+                    assert!(
+                        error
+                            .to_string()
+                            .contains("VRAM metrics require a CUDA device")
+                    );
+                    assert!(traced.model.calls.is_empty());
+                    continue;
+                }
                 for _ in 0..2 {
                     let expected = plain
                         .generate_from_prompt_with_metadata("hello", 4)
@@ -272,4 +296,24 @@ fn reserves_request_budget_before_prefill_and_cleans_up_failure() {
     assert_eq!(engine.generate_from_prompt("hello", 4).unwrap(), "answer");
     assert_eq!(engine.model.reservations, [(5, 1), (5, 3)]);
     assert_eq!(engine.model.resets, 4);
+}
+
+/// Tracing owns graph observation. Metrics-only and default serving must not
+/// traverse model/layer counters, while traced requests still record activity.
+#[test]
+fn graph_observation_is_exclusive_to_tracing() {
+    for tracing in [false, true] {
+        for metrics in [false, true] {
+            let mut engine = sequence_engine(
+                EngineOptions::new()
+                    .with_tracing(tracing)
+                    .with_metrics(metrics),
+            );
+            assert_eq!(engine.model.graph_tracing, tracing);
+            engine.model.eos_offset = 10;
+            let response = engine.generate_from_prompt("hello", 4).unwrap();
+            assert_eq!(response, "answer answer answer answer");
+            assert_eq!(engine.model.graph_snapshots.get() > 0, tracing);
+        }
+    }
 }

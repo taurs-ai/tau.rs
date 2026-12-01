@@ -324,7 +324,7 @@ fn capture_production_gdn_preserves_state_and_request_lifecycle() {
 #[test]
 #[ignore = "loads a GDN layer from local Qwen3.5-4B and requires NVIDIA CUDA GPU 0"]
 fn capture_gdn_replays_qwen3_5_4b_layer() {
-    use crate::qwen3_5_common::{HybridLayerType, HybridTextConfig};
+    use crate::architectures::qwen3_5_common::{HybridLayerType, HybridTextConfig};
 
     let device = cuda_device();
     let root = std::env::var_os("TAU_QWEN3_5_CAPTURE_TEST_MODEL")

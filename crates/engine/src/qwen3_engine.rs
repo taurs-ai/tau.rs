@@ -147,7 +147,7 @@ impl ChatInferenceEngine for Qwen3SafetensorsEngine {
 
 /// Formats the text-only subset of Qwen3's chat template.
 ///
-/// Qwen3 does not add Qwen2's implicit default system prompt. Historical assistant
+/// Qwen3 uses system prompts supplied by the conversation. Historical assistant
 /// reasoning is removed when it is wrapped in `<think>...</think>`, matching the
 /// Qwen3 template's multi-turn behavior. Structured tool calls are outside the
 /// current `ChatMessage` representation and are rejected rather than reformatted.

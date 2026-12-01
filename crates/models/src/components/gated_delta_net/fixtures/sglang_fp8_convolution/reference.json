@@ -1,0 +1,29 @@
+{
+  "scope": "sglang_actual_gdn_prefill_convolution",
+  "cases": [
+    {
+      "file": "case-0.safetensors",
+      "sha256": "b5b73add58a6c4da966cc383bcd57b8c16d281811f139294ca942d07905e861b",
+      "channels": 129,
+      "tokens": 7
+    },
+    {
+      "file": "case-1.safetensors",
+      "sha256": "4d4ccc8e9445499f8e3cef92e88b44a5ec10c2c5b2abfc98b18213910017e793",
+      "channels": 8192,
+      "tokens": 33
+    },
+    {
+      "file": "case-2.safetensors",
+      "sha256": "2eb9f7b97a64b1c7c1ff2dc1fd6b3d92f71ef92000f0c446b6a523414de4fae6",
+      "channels": 128,
+      "tokens": 257
+    }
+  ],
+  "generator_sha256": "e53cbab8c3fe902d7a959ffc06d5021eff933ecc9b41c1e695128d317d8086dd",
+  "source_sha256": "e5bf5095b98f3407b200fdb7e74ac511a7caa7b1f15b798250ea365dcb41c2a9",
+  "projection_source_sha256": "0b8d6029473a8ad1b170b71ed52ca010bdf3f0705ec2d18db086fb9c82dac7b8",
+  "config_sha256": "74d332d07f582b0d22d35fbe30abeaed69356269a542a2526c8d97b99a14ccb3",
+  "sglang_version": "0.5.22",
+  "gpu": "NVIDIA GeForce RTX 5060 Ti"
+}

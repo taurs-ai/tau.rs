@@ -2,7 +2,7 @@
 
 mod block;
 mod cuda;
-mod diagnostics;
+mod fp8_grouped;
 mod grouped;
 mod prefill;
 mod prepared;

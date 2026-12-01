@@ -15,9 +15,9 @@ use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use tau_engine::ChatInferenceEngine;
 pub use tau_engine::{
-    ModelDType, ModelLoadError, ModelShard, Qwen2SafetensorsEngine,
-    Qwen3_5MoeSafetensorsEngine, Qwen3_5SafetensorsEngine, Qwen3SafetensorsEngine,
-    TensorInfo, load_model_engine, load_model_engine_with_dtype,
+    ModelDType, ModelLoadError, ModelShard, Qwen3_5MoeSafetensorsEngine,
+    Qwen3_5SafetensorsEngine, Qwen3SafetensorsEngine, TensorInfo, load_model_engine,
+    load_model_engine_with_dtype,
 };
 
 pub const DEFAULT_LISTEN_ADDR: &str = "127.0.0.1:18081";
@@ -470,13 +470,13 @@ mod tests {
         assert!(response.body.contains(r#""id":"tau-loopback""#));
     }
 
-    /// Verifies that loopback chat echoes the latest user message.
+    /// Verifies that loopback chat echoes a single user message.
     ///
     /// The test sends an in-memory OpenAI chat request and expects a 200 completion
     /// with the user text in assistant content. It fails by panicking on wrong
     /// status or body content.
     #[test]
-    fn loopback_chat_completion_echoes_last_user_message() {
+    fn loopback_chat_completion_echoes_one_user_message() {
         let mut engine = loopback_chat_engine();
         let response = route_request(
             HttpRequest {
@@ -485,7 +485,6 @@ mod tests {
                 body: concat!(
                     r#"{"model":"tau-loopback","#,
                     r#""messages":["#,
-                    r#"{"role":"system","content":"ignore"},"#,
                     r#"{"role":"user","content":"hello tau"}]}"#,
                 )
                 .to_owned(),

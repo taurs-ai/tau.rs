@@ -8,6 +8,7 @@ pub(super) struct ChatCompletionRequest {
     pub(super) model: String,
     pub(super) messages: Vec<ChatMessage>,
     pub(super) stream: bool,
+    pub(super) include_stream_usage: bool,
     pub(super) max_tokens: Option<usize>,
     pub(super) template: ChatTemplateOptions,
 }
@@ -30,6 +31,7 @@ pub(super) fn parse_chat_completion_request(
     let value: JsonValue = serde_json::from_str(body)
         .map_err(|source| ChatCompletionError::BadRequest(source.to_string()))?;
     reject_deferred_template_options(&value)?;
+    validate_generation_fields(&value)?;
 
     let model = value
         .get("model")
@@ -38,10 +40,21 @@ pub(super) fn parse_chat_completion_request(
             ChatCompletionError::BadRequest("missing model field".to_owned())
         })?
         .to_owned();
-    let stream = value
-        .get("stream")
-        .and_then(JsonValue::as_bool)
-        .unwrap_or(false);
+    let stream = match value.get("stream") {
+        None => false,
+        Some(JsonValue::Bool(stream)) => *stream,
+        Some(_) => {
+            return Err(ChatCompletionError::BadRequest(
+                "stream must be a boolean".to_owned(),
+            ));
+        }
+    };
+    let include_stream_usage = value.get("stream_options").is_some();
+    if include_stream_usage && !stream {
+        return Err(ChatCompletionError::BadRequest(
+            "stream_options requires stream=true".to_owned(),
+        ));
+    }
     let messages = value
         .get("messages")
         .and_then(JsonValue::as_array)
@@ -64,9 +77,45 @@ pub(super) fn parse_chat_completion_request(
         model,
         messages,
         stream,
+        include_stream_usage,
         max_tokens,
         template,
     })
+}
+
+/// Accepts only supported OpenAI fields and explicit settings equivalent to
+/// the server's greedy generation, normal EOS and usage-reporting contract.
+fn validate_generation_fields(value: &JsonValue) -> Result<(), ChatCompletionError> {
+    let fields = value.as_object().ok_or_else(|| {
+        ChatCompletionError::BadRequest("chat request must be an object".to_owned())
+    })?;
+    for (field, value) in fields {
+        let supported = match field.as_str() {
+            "model"
+            | "messages"
+            | "stream"
+            | "max_tokens"
+            | "max_completion_tokens"
+            | "reasoning"
+            | "reasoning_effort"
+            | "chat_template_kwargs"
+            | "tools"
+            | "tool_choice"
+            | "continue_final_message" => true,
+            "temperature" => value.as_f64() == Some(0.0),
+            "top_p" => value.as_f64() == Some(1.0),
+            "ignore_eos" => value.as_bool() == Some(false),
+            "stream_options" => value == &serde_json::json!({"include_usage": true}),
+            "stop" => value.is_null() || value.as_array().is_some_and(Vec::is_empty),
+            _ => false,
+        };
+        if !supported {
+            return Err(ChatCompletionError::BadRequest(format!(
+                "unsupported chat request setting {field:?}"
+            )));
+        }
+    }
+    Ok(())
 }
 
 /// Parses optional OpenAI chat token-limit fields.
@@ -81,6 +130,15 @@ fn parse_chat_max_tokens(
     let max_completion_tokens =
         parse_optional_positive_usize(value, "max_completion_tokens")?;
     let max_tokens = parse_optional_positive_usize(value, "max_tokens")?;
+
+    if let (Some(completion), Some(legacy)) = (max_completion_tokens, max_tokens)
+        && completion != legacy
+    {
+        return Err(ChatCompletionError::BadRequest(
+            "max_tokens and max_completion_tokens must agree when both are set"
+                .to_owned(),
+        ));
+    }
 
     Ok(max_completion_tokens.or(max_tokens))
 }

@@ -81,7 +81,7 @@ pub(super) struct TemplateCatalog {
 
 impl TemplateCatalog {
     /// Applies the reader's policy and reports errors before any prompt inference.
-    /// A single source ignores names; collections apply their declared policy.
+    /// An explicit name must exist in either a single or a multi-entry catalog.
     pub(super) fn select(
         &self,
         preferred: Option<&str>,
@@ -90,9 +90,7 @@ impl TemplateCatalog {
             .entries
             .first()
             .ok_or_else(|| template_error("empty named template collection"))?;
-        if matches!(self.policy, SelectionPolicy::FirstAvailable)
-            && let Some(name) = preferred
-        {
+        if let Some(name) = preferred {
             return self.entries.iter().find(|e| e.name == name).ok_or_else(|| {
                 template_error(format!(
                     "unknown template name {name:?}; available: {:?}",
@@ -117,7 +115,7 @@ pub(super) fn load(
     let tokens = hugging_face::special_tokens(&config);
     let catalog = if let Some(path) = selection.file() {
         if path.extension().and_then(|v| v.to_str()) != Some("jinja") {
-            return Err(template_error("--chat-template accepts .jinja files"));
+            return Err(template_error("--chat-template-file accepts .jinja files"));
         }
         Some(TemplateCatalog {
             entries: vec![TemplateEntry {
@@ -179,7 +177,7 @@ mod tests {
         assert_eq!(catalog.select(Some("default")).unwrap().name, "default");
         assert!(catalog.select(Some("missing")).is_err());
         catalog.policy = SelectionPolicy::Single;
-        assert_eq!(catalog.select(Some("missing")).unwrap().name, "alternate");
+        assert!(catalog.select(Some("missing")).is_err());
         catalog.entries.clear();
         assert!(catalog.select(None).is_err());
     }

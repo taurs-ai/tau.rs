@@ -7,7 +7,27 @@ use crate::components::GraphFeedForward;
 use crate::components::cuda::graph::CapturedGraph;
 use crate::{CudaGraphStats, GraphPhase};
 use candle::{DType, Module, Result as CandleResult, Tensor, Var};
+use candle_nn::Activation;
+use tau_cuda_kernels::Fp8TmaOutputRole;
 
+/// One captured BF16 MLP computation with fixed input/output slots and a count
+/// of successful replays. The graph's retained closure keeps the shared weights
+/// and buffer handles alive. Each Mlp has separate prefill/decode instances so a
+/// fixed prompt-chunk shape and a single-token shape can be reused independently.
+///
+/// The lifecycle methods live on Mlp: ensure_graph checks eligibility and shape,
+/// allocates slots, warms ordinary forward and captures it once. replay_graph
+/// copies current activations into the retained input, launches recorded GPU
+/// work and, only when tracing is enabled, increments replays. forward_graph
+/// coordinates those steps; cuda_graph_counts exposes optional observations.
+///
+/// The decoder uses this owner for eligible attention-layer feed-forward regions.
+/// GDN layers include ordinary MLP forward in their enclosing layer graph; native
+/// FP8 projections contribute operations to the shared prepared-program path.
+/// Captured addresses remain fixed but values change on each replay. The returned
+/// tensor aliases the output slot, so downstream work must consume it on the
+/// serialized stream before another replay overwrites it. This owner retains one
+/// shape per phase rather than caching arbitrary chunk-length variants.
 pub(super) struct MlpGraph {
     graph: CapturedGraph<Box<dyn FnMut() -> CandleResult<()>>>,
     input: Var,
@@ -16,6 +36,7 @@ pub(super) struct MlpGraph {
 }
 
 impl std::fmt::Debug for MlpGraph {
+    /// Reports replay activity without reading device buffers or graph internals.
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MlpGraph")
             .field("replays", &self.replays)
@@ -24,21 +45,73 @@ impl std::fmt::Debug for MlpGraph {
 }
 
 impl GraphFeedForward for Mlp {
+    /// Enables diagnostic counters before capture; optimized serving leaves them
+    /// disabled. Graph eligibility, capture and replay do not depend on this flag.
+    fn set_graph_tracing(&mut self, enabled: bool) {
+        self.trace_graphs = enabled;
+    }
+
+    /// Prefill uses the same packed SiLU and projection policy as eager chunks.
+    fn supports_prepared_prefill(&self, input: &Tensor) -> bool {
+        self.activation == Activation::Silu
+            && self.gate_up_projection.supports_prepared_prefill(input)
+            && self.down_proj.supports_prepared_weights()
+    }
+
+    /// Records multi-row feed-forward arithmetic in the caller's fixed slots.
+    fn prepare_prefill_program(
+        &self,
+        program: &mut crate::components::PreparedProgram,
+        input: &Tensor,
+    ) -> CandleResult<Tensor> {
+        if !self.supports_prepared_prefill(input) {
+            candle::bail!("unsupported prepared MLP prefill")
+        }
+        if self.down_proj.prefers_prepared_silu_quantization() {
+            let packed = self
+                .gate_up_projection
+                .prepare_prefill_projection(program, input)?;
+            return self.down_proj.prepare_prefill_silu(program, &packed);
+        }
+        let hidden = self.gate_up_projection.prepare_prefill_program(
+            program,
+            input,
+            self.prefill_swiglu,
+        )?;
+        self.down_proj.prepare_prefill_with_output_role(
+            program,
+            &hidden,
+            Some(Fp8TmaOutputRole::MlpDown),
+        )
+    }
+    /// Prepared single-token execution has its own storage contract; qualifying
+    /// native FP8 slots must not enable the older allocating layer-graph path.
+    fn supports_prepared_decode(&self, input: &Tensor) -> bool {
+        if !self.gate_up_projection.is_fp8() && !self.down_proj.is_fp8() {
+            return self.supports_layer_graph(input)
+                && input.dims3().is_ok_and(|(b, t, _)| b == 1 && t == 1);
+        }
+        input.dims() == [1, 1, self.hidden_size]
+            && self.gate_up_projection.supports_prepared_input(input)
+            && self.down_proj.supports_prepared_weights()
+    }
     /// Contributes ordinary MLP operations to the model's complete decode program;
     /// the model owner performs capture rather than replaying this MLP's own graph.
     fn prepare_decode_program(
         &self,
-        program: &mut crate::components::DecodeProgram,
+        program: &mut crate::components::PreparedProgram,
         input: &Tensor,
     ) -> CandleResult<Tensor> {
         Mlp::prepare_decode_program(self, program, input)
     }
-    fn supports_layer_graph(&self, xs: &Tensor) -> bool {
+    fn supports_layer_graph_input(&self, xs: &Tensor, dtype: DType) -> bool {
         let hidden = self.hidden_size;
 
         self.gate_up_projection.is_packed()
+            && !self.gate_up_projection.is_fp8()
+            && !self.down_proj.is_fp8()
             && self.dtype == DType::BF16
-            && xs.dtype() == self.dtype
+            && dtype == self.dtype
             && xs.is_contiguous()
             && xs.dims3().is_ok_and(|(batch, length, width)| {
                 batch == 1 && length > 0 && width == hidden
@@ -62,6 +135,9 @@ impl GraphFeedForward for Mlp {
     /// Counts one capture for each retained prefill/decode graph and adds their
     /// recorded replays. Empty graph slots contribute nothing to the snapshot.
     fn cuda_graph_counts(&self) -> CudaGraphStats {
+        if !self.trace_graphs {
+            return CudaGraphStats::default();
+        }
         [&self.decode_graph, &self.prefill_graph]
             .into_iter()
             .flatten()
@@ -172,7 +248,9 @@ impl Mlp {
         // no host synchronization is needed here. Count successful replay launches.
         graph.input.set(xs)?;
         graph.graph.replay()?;
-        graph.replays += 1;
+        if self.trace_graphs {
+            graph.replays += 1;
+        }
         // Return a tensor sharing the output slot, not an independent snapshot.
         // Downstream work must consume it on the serialized stream before a later
         // replay overwrites the slot; "detached" does not copy the underlying data.

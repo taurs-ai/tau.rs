@@ -49,14 +49,39 @@ fn graph_fixture(device: &Device) -> Mlp {
             .to_dtype(DType::BF16)
             .unwrap()
     };
-    Mlp::from_separate_weights(
+    let mut mlp = Mlp::from_separate_weights(
         weight(64, 32, 1),
         weight(64, 32, 7),
         weight(32, 64, 11),
         Activation::Silu,
         true,
     )
-    .unwrap()
+    .unwrap();
+    mlp.set_graph_tracing(true);
+    mlp
+}
+
+/// Disabling observation must stop replay counters without changing actual CUDA
+/// work. Compare every output bit and inspect retained counters after capture.
+#[test]
+fn graph_replays_without_diagnostic_counters_when_tracing_is_off() {
+    // SAFETY: Both MLPs and their retained slots stay on this private stream.
+    let device = unsafe { crate::components::new_capture_device(0) }.unwrap();
+    let mut traced = graph_fixture(&device);
+    let mut ordinary = traced.clone();
+    ordinary.set_graph_tracing(false);
+    let input = Tensor::ones((1, 1, 32), DType::BF16, &device).unwrap();
+    for phase in [GraphPhase::Decode, GraphPhase::Prefill] {
+        for _ in 0..3 {
+            let expected = traced.forward_graph(&input, phase).unwrap();
+            let actual = ordinary.forward_graph(&input, phase).unwrap();
+            check_graph_output(&expected, &actual).unwrap();
+            assert_eq!(ordinary.cuda_graph_counts(), CudaGraphStats::default());
+        }
+    }
+    assert_eq!(ordinary.decode_graph.as_ref().unwrap().replays, 0);
+    assert_eq!(ordinary.prefill_graph.as_ref().unwrap().replays, 0);
+    assert_eq!(traced.cuda_graph_counts().mlp_graph_replays, 6);
 }
 
 /// Complete-vector probes reject numerical differences and nonfinite outputs.
@@ -85,6 +110,7 @@ fn graph_comparison_detects_corruption() {
 }
 
 fn check_mlp_graph_lifecycle(mut mlp: Mlp) {
+    mlp.set_graph_tracing(true);
     use crate::components::cuda::graph::tests::address;
     let device = mlp.device.clone();
     let hidden = mlp.hidden_size;
@@ -278,7 +304,7 @@ fn mlp_graph_replays_qwen3_5_4b_layer() {
         text["hidden_size"].as_u64().unwrap() as usize,
         text["intermediate_size"].as_u64().unwrap() as usize,
         Activation::Silu,
-        true,
+        crate::ModelLoadOptions::default().with_optimize_kernel(true),
         vb.pp("model.language_model.layers.0.mlp"),
     )
     .unwrap();

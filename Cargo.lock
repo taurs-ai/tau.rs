@@ -536,6 +536,7 @@ version = "0.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2d1f04709a8ac06e8e8042875a3c466cc4832d3c1a18dbcb9dba3c6e83046bc"
 dependencies = [
+ "bytemuck",
  "half",
  "num-traits",
  "rand",
@@ -1655,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "tau-chat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "minijinja",
  "minijinja-contrib",
@@ -1666,18 +1667,19 @@ dependencies = [
 
 [[package]]
 name = "tau-cuda-kernels"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "cudaforge",
+ "libloading 0.8.9",
 ]
 
 [[package]]
 name = "tau-dist"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "tau-engine"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "candle-core",
  "half",
@@ -1692,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "tau-metrics"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "candle-core",
  "libloading 0.8.9",
@@ -1703,12 +1705,14 @@ dependencies = [
 
 [[package]]
 name = "tau-models"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "candle-core",
  "candle-nn",
  "candle-transformers",
+ "float8",
  "half",
+ "memchr",
  "memmap2",
  "safetensors 0.8.0",
  "serde",
@@ -1721,7 +1725,7 @@ dependencies = [
 
 [[package]]
 name = "tau-server"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde_json",
  "tau-chat",
@@ -1730,7 +1734,7 @@ dependencies = [
 
 [[package]]
 name = "tauctl"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "tau-server",
 ]

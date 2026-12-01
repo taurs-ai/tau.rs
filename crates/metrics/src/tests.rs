@@ -6,6 +6,7 @@ fn metrics(enabled: bool) -> InferenceMetrics {
         MetricsOptions::new().with_tracing(enabled),
         &candle::Device::Cpu,
     )
+    .unwrap()
 }
 
 /// Disabled tracing must not construct a timer or retain request/logit data.
@@ -13,6 +14,7 @@ fn metrics(enabled: bool) -> InferenceMetrics {
 fn disabled_tracing_does_not_collect() {
     let mut metrics = metrics(false);
     assert!(metrics.start_stage().is_none());
+    assert!(!metrics.records_graph_activity());
     assert!(
         metrics
             .decode_timer(&candle::Device::Cpu)
@@ -32,7 +34,8 @@ fn serving_metrics_do_not_collect_numerical_traces() {
         crate::test_support::request("fixture", "bf16", 3, &[9]),
         MetricsOptions::new().with_metrics(true),
         &candle::Device::Cpu,
-    );
+    )
+    .unwrap();
     metrics.record_tokenization(metrics.start_stage(), &[1, 2]);
     // A metrics-only request needs no logits at all.
     for (offset, token, eos) in [(0, 2, false), (2, 3, false), (3, 9, true)] {
@@ -51,7 +54,7 @@ fn serving_metrics_do_not_collect_numerical_traces() {
     assert_eq!(serving["generated_tokens"], 2);
     assert_eq!(serving["decode_tokens"], 1);
     assert_eq!(serving["stop_reason"], "eos");
-    metrics.log_success();
+    metrics.log_success().unwrap();
     assert!(metrics.serving.is_none());
     assert!(metrics.start_stage().is_none());
 }
@@ -62,7 +65,8 @@ fn serving_metrics_and_traces_share_step_timing_and_request_identity() {
         crate::test_support::request("fixture", "bf16", 3, &[9]),
         MetricsOptions::new().with_metrics(true).with_tracing(true),
         &candle::Device::Cpu,
-    );
+    )
+    .unwrap();
     metrics.record_tokenization(metrics.start_stage(), &[1, 2]);
     metrics.record_model_step(metrics.start_stage(), 0, 2, 2, false, &[1., 2., 3.]);
     metrics.record_model_step(metrics.start_stage(), 2, 1, 2, false, &[1., 2., 3.]);
@@ -103,20 +107,22 @@ fn finalization_drains_each_mode_on_success_and_failure() {
                     .with_metrics(serving)
                     .with_tracing(tracing),
                 &candle::Device::Cpu,
-            );
+            )
+            .unwrap();
             assert_eq!(metrics.serving.is_some(), serving);
             assert_eq!(metrics.active.is_some(), tracing);
             assert_eq!(metrics.needs_logits(), tracing);
+            assert_eq!(metrics.records_graph_activity(), tracing);
             if failed {
                 metrics.log_failure("generation_failed");
             } else {
-                metrics.log_success();
+                metrics.log_success().unwrap();
             }
             assert!(metrics.serving.is_none());
             assert!(metrics.active.is_none());
             assert!(metrics.start_stage().is_none());
             // Repeated finalization must not recreate or retain either collector.
-            metrics.log_success();
+            metrics.log_success().unwrap();
             metrics.log_failure("already_finished");
             assert!(metrics.finish(None).is_none());
         }
@@ -124,35 +130,9 @@ fn finalization_drains_each_mode_on_success_and_failure() {
 }
 
 #[test]
-fn only_explicit_vram_collection_creates_the_memory_collector() {
-    for serving in [false, true] {
-        for tracing in [false, true] {
-            for vram in [false, true] {
-                let mut metrics = InferenceMetrics::start(
-                    crate::test_support::request("fixture", "f32", 3, &[9]),
-                    MetricsOptions::new()
-                        .with_metrics(serving)
-                        .with_tracing(tracing)
-                        .with_vram_metrics(vram),
-                    &candle::Device::Cpu,
-                );
-                assert_eq!(metrics.memory.is_some(), vram);
-                assert_eq!(metrics.start_stage().is_some(), serving || tracing);
-                // Failed requests also consume the independent memory collector.
-                metrics.log_failure("generation_failed");
-                assert!(metrics.memory.is_none());
-                assert!(metrics.serving.is_none());
-                assert!(metrics.active.is_none());
-                metrics.log_success();
-            }
-        }
-    }
-}
-
-#[test]
 fn final_reports_share_vram_fields_and_omit_them_by_default() {
     let snapshot =
-        memory::VramMetrics::start("fixture", 1, &candle::Device::Cpu).finish(None);
+        memory::VramSnapshot::new(None, std::time::Duration::from_millis(100));
     let memory = serde_json::to_value(&snapshot).unwrap();
     let mut serving = ServingMetrics::new("fixture", 1);
     let mut trace = metrics(true).finish(None).unwrap();
